@@ -28,7 +28,8 @@ COUNT_SQL = (
     "where table_schema='public' and table_type='BASE TABLE' order by 1"
 )
 
-SNAPSHOT_SQL = """
+# mixdb.py 도 이 정의를 쓴다
+SNAPSHOTS_DDL = """
 create schema if not exists mix;
 create table if not exists mix.snapshots (
     id            bigserial primary key,
@@ -38,6 +39,9 @@ create table if not exists mix.snapshots (
     bytes         bigint not null,
     server_counts jsonb not null
 );
+"""
+
+SNAPSHOT_SQL = SNAPSHOTS_DDL + """
 insert into mix.snapshots (dump_file, md5, bytes, server_counts)
 values (:'dump_file', :'md5', :'bytes'::bigint, :'counts'::jsonb)
 returning id;

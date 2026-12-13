@@ -3,3 +3,5 @@ reader.env
 sync.conf
 dump/
 __pycache__/
+.venv/
+.hf-cache/

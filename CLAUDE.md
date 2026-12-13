@@ -10,14 +10,19 @@
 
 ## 하지 말 것
 - `.env`, `reader.env`를 읽거나 내용을 출력하지 않는다
+- `%APPDATA%\postgresql\pgpass.conf`를 읽거나 출력하지 않는다
 - 실제 서버에 ssh·scp로 접속하지 않는다. 서버 쪽은 가짜로 시험한다. 실제 실행은 진우가 한다
 - DB `podcast`를 시험으로 덮어쓰지 않는다. 시험은 같은 컨테이너의 `podcast_test` DB에서 한다
 - `docker compose down -v` 금지(데이터 삭제)
 
 ## 완료 기준
-- "다 했다"는 완료가 아니다. 시험(`python -m unittest -v`)이 전부 통과하고 그 출력을 보여 줘야 한다
+- "다 했다"는 완료가 아니다. 시험(`.venv\Scripts\python -m unittest -v`)이 전부 통과하고 그 출력을 보여 줘야 한다
+- bash의 `python`은 쓰지 않는다. MSYS2 Python이라 torch·psycopg가 설치되지 않는다
 - 진우가 실제로 한 번 돌려 합격해야 최종 완료
 - 끝낼 때 바꾼 파일 목록, 시험 출력, 남은 것을 보고한다
+
+## 채점
+- 채점은 `RUBRIC.md`를 따른다. 새 질문은 기준부터 적고 채점한다
 
 ## Windows 함정
 - 바이너리(덤프)를 PowerShell 파이프로 넘기면 깨진다. 파일 경로로 넘긴다. PC 컨테이너는 `./dump`를 `/dump`(읽기 전용)로 본다

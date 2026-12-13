@@ -1,0 +1,152 @@
+"""PC DB 접속과 mix 스키마(임베딩·판정·검색 기록).
+
+접속: 127.0.0.1:5435, 사용자 podcast, search_path = mix, public.
+비밀번호는 PGPASSWORD 환경 변수 또는 pgpass.conf (libpq 기본 방식).
+"""
+
+import os
+import random
+
+import psycopg
+
+from embedding import MODELS, doc_text, text_md5
+from sync_from_server import SNAPSHOTS_DDL
+
+READER_ROLE = "podcast_reader"
+
+
+def connect(dbname="podcast", user="podcast"):
+    # 비밀번호는 코드에 두지 않는다. libpq 가 PGPASSWORD 환경 변수나 %APPDATA%\postgresql\pgpass.conf 에서 찾는다
+    return psycopg.connect(
+        host=os.environ.get("PGHOST", "127.0.0.1"),
+        port=int(os.environ.get("PGPORT", "5435")),
+        dbname=dbname, user=user,
+        options="-c search_path=mix,public",
+        # autocommit: 문장마다 바로 반영, 여러 문장은 conn.transaction() 으로 묶는다.
+        # (autocommit 이 아니면 transaction() 이 바깥 암묵 트랜잭션 안의 savepoint 가 되어 닫을 때 다 버려진다)
+        autocommit=True,
+    )
+
+
+def _vector_table_ddl(spec):
+    # 모델마다 벡터 길이가 달라 표를 나눈다. 길이를 박아 두어야 HNSW 색인을 걸 수 있고, 잘못된 길이는 DB가 막는다
+    return f"""
+create table if not exists mix.{spec.table} (
+    model       text   not null check (model = '{spec.hf_name}'),
+    episode_id  bigint not null,
+    snapshot_id bigint not null references mix.snapshots(id),
+    text_md5    text   not null,
+    embedding   mix.vector({spec.dim}) not null,
+    embedded_at timestamptz not null default now(),
+    primary key (model, episode_id)
+);
+"""
+
+
+SCHEMA_SQL = SNAPSHOTS_DDL + """
+create extension if not exists vector with schema mix;
+""" + "".join(_vector_table_ddl(s) for s in MODELS.values()) + """
+create table if not exists mix.judgments (
+    question   text not null,
+    episode_id bigint not null,
+    score      smallint not null check (score in (0, 1, 2)),
+    judged_at  timestamptz not null default now(),
+    primary key (question, episode_id)
+);
+create table if not exists mix.judgment_history (
+    id         bigserial primary key,
+    question   text not null,
+    episode_id bigint not null,
+    old_score  smallint not null check (old_score in (0, 1, 2)),
+    new_score  smallint not null check (new_score in (0, 1, 2)),
+    changed_at timestamptz not null default now()
+);
+create table if not exists mix.eval_runs (
+    id          bigserial primary key,
+    run_id      uuid not null,            -- 검색 한 번(질문 하나)의 묶음
+    ran_at      timestamptz not null default now(),
+    snapshot_id bigint not null references mix.snapshots(id),
+    model       text not null,
+    query_mode  text not null check (query_mode in ('ko', 'en')),
+    question    text not null,
+    rank        int  not null check (rank >= 1),
+    episode_id  bigint not null,
+    similarity  real not null,
+    unique (run_id, rank)
+);
+grant usage on schema mix to {reader};
+grant select on all tables in schema mix to {reader};
+alter default privileges for role podcast in schema mix grant select on tables to {reader};
+""".format(reader=READER_ROLE)
+
+
+def ensure_schema(conn):
+    with conn.transaction():
+        conn.execute(SCHEMA_SQL)
+
+
+def latest_snapshot_id(conn):
+    row = conn.execute("select max(id) from mix.snapshots").fetchone()
+    if row[0] is None:
+        raise RuntimeError("mix.snapshots 가 비어 있음. 동기화부터")
+    return row[0]
+
+
+def vector_literal(vec):
+    return "[" + ",".join(f"{float(x):.7g}" for x in vec) + "]"
+
+
+def store_vectors(conn, spec, snapshot_id, rows):
+    """rows: (episode_id, text_md5, vector). 같은 (모델, episode_id)는 덮어써서 중복이 안 생긴다."""
+    with conn.transaction(), conn.cursor() as cur:
+        cur.executemany(
+            f"""insert into mix.{spec.table} (model, episode_id, snapshot_id, text_md5, embedding)
+                values (%s, %s, %s, %s, %s::mix.vector)
+                on conflict (model, episode_id) do update
+                set snapshot_id = excluded.snapshot_id, text_md5 = excluded.text_md5,
+                    embedding = excluded.embedding, embedded_at = now()""",
+            [(spec.hf_name, eid, snapshot_id, md5, vector_literal(v)) for eid, md5, v in rows],
+        )
+
+
+def sample_episode_ids(conn, n, seed):
+    """public.episodes(= 최신 snapshot) 에서 seed 고정으로 n개 고른다."""
+    ids = [r[0] for r in conn.execute("select episode_id from public.episodes order by episode_id")]
+    return sorted(random.Random(seed).sample(ids, min(n, len(ids))))
+
+
+def episode_texts(conn, episode_ids):
+    rows = conn.execute(
+        "select episode_id, title, description_text from public.episodes where episode_id = any(%s) "
+        "order by episode_id", (list(episode_ids),)).fetchall()
+    return [(eid, doc_text(title, desc)) for eid, title, desc in rows]
+
+
+def embed_episodes(conn, spec, encode, episode_ids, snapshot_id):
+    """에피소드 글을 만들고 encode(texts) → (n, dim) 으로 바꿔 저장한다. 저장한 수를 돌려준다."""
+    items = episode_texts(conn, episode_ids)
+    vecs = encode([t for _, t in items])
+    if len(vecs) != len(items) or any(len(v) != spec.dim for v in vecs):
+        raise ValueError(f"{spec.key}: 벡터 모양이 다름 (기대 {len(items)}×{spec.dim})")
+    store_vectors(conn, spec, snapshot_id, [(eid, text_md5(t), v) for (eid, t), v in zip(items, vecs)])
+    return len(items)
+
+
+def missing_episode_ids(conn, spec, limit=None):
+    """이 모델의 벡터가 없는 에피소드 id (작은 것부터)."""
+    return [r[0] for r in conn.execute(
+        f"""select e.episode_id from public.episodes e
+            where not exists (select 1 from mix.{spec.table} v
+                              where v.model = %s and v.episode_id = e.episode_id)
+            order by e.episode_id limit %s""",
+        (spec.hf_name, limit))]
+
+
+def count_missing(conn, spec):
+    """public.episodes 중 이 모델의 벡터가 없는 에피소드 수. 하네스가 '임베딩 빠짐'을 잡는 데 쓴다."""
+    return conn.execute(
+        f"""select count(*) from public.episodes e
+            where not exists (select 1 from mix.{spec.table} v
+                              where v.model = %s and v.episode_id = e.episode_id)""",
+        (spec.hf_name,),
+    ).fetchone()[0]

@@ -6,85 +6,28 @@
 import contextlib
 import hashlib
 import io
-import re
 import shutil
-import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
-import sync_from_server as s  # noqa: E402
+from tests.pgtest import (DUMP_DIR, SOURCE_DB, TEST_DB, FakeServer, check_container, counts_of,
+                          docker_psql, fake_output, make_src_dump, md5_of, reset_test_db, s,
+                          write_test_conf)
 
-CONTAINER = "podcast-dev-db"
-SOURCE_DB = "podcast"      # 가짜 덤프를 뜨는 곳 (읽기만)
-TEST_DB = "podcast_test"   # 복원 시험은 여기서만
-DUMP_DIR = ROOT / "dump"
 SRC_DUMP = DUMP_DIR / "test-src.dump"
 BROKEN_DUMP = DUMP_DIR / "test-broken.dump"
 EDITED_TABLE = "show_snapshots"  # 바탕 상태에서 몇 줄 지워 서버와 다르게 만들 표
-
-
-def docker_psql(sql, db, user="podcast"):
-    assert db != SOURCE_DB or sql.lstrip().lower().startswith("select"), "podcast DB에는 읽기만"
-    r = subprocess.run(
-        ["docker", "exec", "-i", CONTAINER, "psql", "-U", user, "-d", db, "-X", "-q",
-         "-v", "ON_ERROR_STOP=1", "-At", "-F", "\t"],
-        input=sql, capture_output=True, text=True, encoding="utf-8")
-    if r.returncode != 0:
-        raise RuntimeError(f"psql({db}, {user}) 실패: {r.stderr}")
-    return r.stdout
-
-
-def counts_of(db):
-    rows = docker_psql(s.COUNT_SQL, db).split("\n")
-    return {t: int(n) for t, n in (line.split("\t") for line in rows if line)}
-
-
-def md5_of(path):
-    return hashlib.md5(path.read_bytes()).hexdigest()
-
-
-def fake_output(name, size, md5, counts, newline="\r\n"):
-    """원격 스크립트가 `ssh -t` 로 내보내는 모양 그대로 (sudo 프롬프트 + \\r\\n)."""
-    lines = ["[sudo] password for jinnu: ", "아무 안내 문구"]
-    lines += [f"COUNT {t} {n}" for t, n in counts.items()]
-    lines += [f"FILE /home/jinnu/devcopy/{name}", f"BYTES {size}", f"MD5 {md5}"]
-    return newline.join(lines) + newline
-
-
-class FakeServer:
-    """가짜 원격 실행기와 가짜 scp. fetch 가 불렸는지도 기록한다."""
-
-    def __init__(self, rc, output, source):
-        self.rc, self.output, self.source = rc, output, source
-        self.fetched = False
-
-    def runner(self, cfg):
-        return self.rc, self.output
-
-    def fetcher(self, cfg, remote):
-        self.fetched = True
-        local = cfg.dump_dir / remote.file.rsplit("/", 1)[-1]
-        shutil.copyfile(self.source, local)
-        return local
 
 
 class SyncTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        r = subprocess.run(["docker", "exec", CONTAINER, "pg_isready", "-U", "podcast"], capture_output=True)
-        if r.returncode != 0:
-            raise RuntimeError(f"컨테이너 {CONTAINER} 가 안 떠 있음. `docker compose up -d` 먼저")
-        # 가짜 덤프: PC podcast DB에서 뜬다. 바이너리라 파이프 대신 바이트로 받아 파일에 쓴다
-        r = subprocess.run(["docker", "exec", CONTAINER, "pg_dump", "-U", "podcast", "-d", SOURCE_DB, "-Fc"],
-                           capture_output=True, check=True)
-        SRC_DUMP.write_bytes(r.stdout)
+        check_container()
+        data = make_src_dump(SRC_DUMP)
         # 복원 도중 실패용: 목차는 멀쩡하고 데이터 중간에서 끊긴 덤프
-        BROKEN_DUMP.write_bytes(r.stdout[: int(len(r.stdout) * 0.6)])
+        BROKEN_DUMP.write_bytes(data[: int(len(data) * 0.6)])
         cls.server_counts = counts_of(SOURCE_DB)
         assert cls.server_counts[EDITED_TABLE] > 5
 
@@ -96,13 +39,7 @@ class SyncTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         self.conf = self.tmp / "sync.conf"
-        self.conf.write_text(
-            "[server]\nhost = fake@example.invalid\nkey = none\ncompose_file = /x/compose.yaml\n"
-            f"[pc]\ncontainer = {CONTAINER}\ndb_user = podcast\ndb_name = {TEST_DB}\ndump_dir = {DUMP_DIR}\n",
-            encoding="utf-8")
-        cfg = s.load_config(self.conf)
-        self.assertEqual(cfg.db_name, TEST_DB)  # podcast 를 덮어쓰지 않게
-        self.cfg = cfg
+        self.cfg = write_test_conf(self.conf)
         self.reset_test_db()
         self.before = self.fingerprint()
 
@@ -114,13 +51,7 @@ class SyncTests(unittest.TestCase):
     # ---------- 바탕 상태 ----------
 
     def reset_test_db(self):
-        docker_psql(f"select pg_terminate_backend(pid) from pg_stat_activity where datname = '{TEST_DB}';"
-                    f"drop database if exists {TEST_DB};", "postgres")
-        docker_psql(f"create database {TEST_DB} owner podcast;", "postgres")
-        # podcast DB 와 같은 기본 권한: podcast 가 만드는 public 표는 podcast_reader 가 읽는다
-        docker_psql("alter default privileges for role podcast in schema public "
-                    "grant select on tables to podcast_reader;", TEST_DB)
-        s.pc_restore(self.cfg, SRC_DUMP)
+        reset_test_db(self.cfg, SRC_DUMP)
         # 서버와 다른 '이전' 상태로 만든다 + PC에서만 쓰는 mix 표
         docker_psql(f"delete from public.{EDITED_TABLE} where ctid in "
                     f"(select ctid from public.{EDITED_TABLE} limit 5);"
@@ -149,8 +80,7 @@ class SyncTests(unittest.TestCase):
         return rc, out.rstrip("\n").splitlines()[-1], out
 
     def normal_server(self, name="test-sync-ok.dump"):
-        return FakeServer(0, fake_output(name, SRC_DUMP.stat().st_size, md5_of(SRC_DUMP), self.server_counts),
-                          SRC_DUMP)
+        return FakeServer.normal(name, SRC_DUMP, self.server_counts)
 
     def assert_unchanged(self):
         self.assertEqual(self.fingerprint(), self.before, "PC public 이 바뀌었음")
