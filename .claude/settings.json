@@ -1,0 +1,10 @@
+{
+  "permissions": {
+    "deny": [
+      "Read(./.env)",
+      "Read(./reader.env)",
+      "Bash(ssh:*)",
+      "Bash(scp:*)"
+    ]
+  }
+}

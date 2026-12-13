@@ -1,0 +1,12 @@
+services:
+  db:
+    image: pgvector/pgvector:pg17
+    container_name: podcast-dev-db
+    env_file: .env
+    ports:
+      - "127.0.0.1:5435:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./dump:/dump:ro
+volumes:
+  pgdata:

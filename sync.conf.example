@@ -1,0 +1,15 @@
+# sync.conf 의 본보기. 복사해서 sync.conf 로 쓴다 (sync.conf 는 git 제외)
+[server]
+host = jinnu@server.example
+key = %USERPROFILE%\.ssh\ssh-key-2026-12-01.key
+# 진우가 서버에 올려 둔 원격 스크립트 위치
+remote_script = ~/devcopy_dump.sh
+compose_file = /home/jinnu/podcast/compose.yaml
+db_user = podcast
+db_name = podcast
+
+[pc]
+container = podcast-dev-db
+db_user = podcast
+db_name = podcast
+dump_dir = dump

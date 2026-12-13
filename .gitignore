@@ -1,0 +1,5 @@
+.env
+reader.env
+sync.conf
+dump/
+__pycache__/
