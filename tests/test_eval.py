@@ -154,6 +154,7 @@ class RubricTests(unittest.TestCase):
         self.assertIn("- 2: 웃기거나 유쾌한 분위기가 중심", c)
         self.assertNotIn("연애와 무관", c)          # 다른 질문 기준은 안 섞임
         self.assertNotIn("영어 질문:", c)           # 영어 문장은 기준 글이 아님
+        self.assertIn("내용이 얕은 것과 없는 것은 다르다", c)  # 12/13 22:04 진우가 정한 공통 기준
         self.assertIsNone(RUBRIC.criteria(9))
         self.assertEqual(RUBRIC.get(3).text("en"),
                          "I've been feeling unmotivated lately and want to hear something motivating")

@@ -120,6 +120,40 @@ class ClaudeJudgeToolTests(DbCase):
                          sorted([(e[1], 1, 2), (e[3], 0, 1), (e[4], 2, 0)]))
         self.assertTrue(all(m["note"] and m["title"] for m in a["mismatches"]))
 
+    def test_disagree_loop(self):
+        run, _ = self.search(1)
+        e = self.episodes(run)
+        jin = [0, 2, 1, 0, 2]
+        cla = [2, 1, 0, 0, 2]          # 0점 여부가 갈린 것: e[0](0↔2), e[2](1↔0)
+        for eid, js, cs in zip(e, jin, cla):
+            ev.save_judgment(self.conn, 1, eid, js)
+            ev.save_judgment(self.conn, 1, eid, cs, judge=ev.CLAUDE, note=f"이유 {eid}")
+        self.conn.execute("update public.episodes set description = %s where episode_id = %s",
+                          ("Long note. " * 80 + "THE END", e[0]))   # 400자보다 긴 쇼노트
+        items = ev.disagreements(self.conn)
+        self.assertEqual([x["episode_id"] for x in items], sorted([e[0], e[2]]))
+
+        a = Scripted(["", "x", "2"])   # 첫째 Enter(그대로), 둘째 잘못된 입력 뒤 2
+        self.assertEqual(ev.disagree_loop(self.conn, a.ask, a.out), 1)
+        text = "\n".join(a.lines)
+        self.assertIn("0점 여부가 갈린 것 2개: ① 2개", text)
+        self.assertIn("THE END", text)                                   # 쇼노트 전문
+        for it in items:
+            self.assertIn(f"진우 점수: {it['jinwoo']}   claude 점수: {it['claude']}   claude 이유: 이유 {it['episode_id']}",
+                          text)
+        self.assertIn("쇼노트가 짧거나 일반적이어도 에피소드 내용 문장이 있으면 공통 0 아님", text)  # 새 기준 줄
+        scores = dict(self.conn.execute("select episode_id, score from mix.judgments where judge = 'jinwoo'"))
+        first, second = items[0]["episode_id"], items[1]["episode_id"]
+        self.assertEqual(scores[first], items[0]["jinwoo"])              # Enter 는 그대로
+        self.assertEqual(scores[second], 2)
+        self.assertEqual(self.conn.execute("select question_no, episode_id, judge, old_score, new_score "
+                                           "from mix.judgment_history").fetchall(),
+                         [(1, second, "jinwoo", items[1]["jinwoo"], 2)])
+        claude = dict(self.conn.execute("select episode_id, score from mix.judgments where judge = 'claude'"))
+        self.assertEqual(claude, dict(zip(e, cla)))                      # claude 판정은 그대로
+        still = sorted(x for x in (first, second) if (scores[x] == 0) != (claude[x] == 0))
+        self.assertEqual([x["episode_id"] for x in ev.disagreements(self.conn)], still)  # 맞춰진 건 빠짐
+
     def test_save_validates(self):
         run, _ = self.search(1)
         e = self.episodes(run)

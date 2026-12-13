@@ -295,6 +295,58 @@ def redo_loop(conn, number, ask=input, out=print, rubric=None):
     return changed
 
 
+def disagreements(conn):
+    """0점인지 아닌지가 진우와 claude 사이에 갈린 것. 쇼노트 전문까지.
+    [{question_no, episode_id, show, title, shownote, jinwoo, claude, note}]"""
+    rows = conn.execute(
+        """select j.question_no, j.episode_id, coalesce(s.title, '(채널 없음)'), e.title,
+                  coalesce(e.description_text, ''), j.score, c.score, c.note
+           from mix.judgments j
+           join mix.judgments c on c.question_no = j.question_no and c.episode_id = j.episode_id
+                                and c.judge = 'claude'
+           left join public.episodes e on e.episode_id = j.episode_id
+           left join public.shows s on s.trackid = e.show_trackid
+           where j.judge = 'jinwoo' and (j.score = 0) <> (c.score = 0)
+           order by j.question_no, j.episode_id""").fetchall()
+    return [{"question_no": no, "episode_id": eid, "show": show, "title": title,
+             "shownote": " ".join(desc.split()), "jinwoo": js, "claude": cs, "note": note}
+            for no, eid, show, title, desc, js, cs, note in rows]
+
+
+def disagree_loop(conn, ask=input, out=print, rubric=None):
+    """갈린 것만 쇼노트 전문, 진우 점수, claude 점수·이유와 함께 보여 주고 진우가 다시 매긴다.
+    Enter = 진우 점수 그대로, 0/1/2 = 바꿈(바뀌면 history 에 남음), q = 그만. 바꾼 수를 돌려준다."""
+    rubric = rubric or load_rubric()
+    items = disagreements(conn)
+    if not items:
+        out("0점 여부가 갈린 것이 없습니다.")
+        return 0
+    counts = {}
+    for it in items:
+        counts[it["question_no"]] = counts.get(it["question_no"], 0) + 1
+    out(f"0점 여부가 갈린 것 {len(items)}개: " + ", ".join(f"{CIRCLED[n - 1]} {c}개" for n, c in sorted(counts.items())))
+    out("Enter = 진우 점수 그대로, 0/1/2 = 바꿈, q = 그만")
+    changed = 0
+    for i, it in enumerate(items, 1):
+        no = it["question_no"]
+        out("")
+        out(f"[{i}/{len(items)}] 질문 {rubric.get(no).label}")
+        for line in rubric.criteria(no).splitlines():
+            out(f"  | {line}")
+        out(f"  채널: {it['show']}")
+        out(f"  제목: {it['title']}")
+        out(f"  쇼노트 전문: {it['shownote'] or '(비어 있음)'}")
+        out(f"  진우 점수: {it['jinwoo']}   claude 점수: {it['claude']}   claude 이유: {it['note']}")
+        ans = _ask(ask, out, "  진우 새 점수 (Enter=그대로, 0/1/2, q)> ", ("", "0", "1", "2", "q"))
+        if ans == "q":
+            break
+        if ans and change_judgment(conn, no, it["episode_id"], int(ans)):
+            changed += 1
+            out(f"  {it['jinwoo']} → {ans}")
+    out(f"바꾼 것 {changed}개")
+    return changed
+
+
 # ---------- 보고 ----------
 
 def verdict(scores):
