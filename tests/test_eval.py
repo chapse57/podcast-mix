@@ -12,6 +12,7 @@ import embed_all  # noqa: E402
 import evaluation as ev  # noqa: E402
 import migrate_question_no as mig  # noqa: E402
 import mixdb  # noqa: E402
+import textfilter  # noqa: E402
 from embedding import MODELS  # noqa: E402
 
 SRC_DUMP = DUMP_DIR / "test-eval-src.dump"
@@ -51,6 +52,49 @@ class VerdictTests(unittest.TestCase):
         self.assertEqual(ev.verdict([None] * 5), ev.PENDING)
         self.assertEqual(ev.verdict([0, None, None, None, None]), ev.FAIL)  # 0점이 있으면 이미 확정
         self.assertEqual(ev.verdict([1, None, 1, 1, 1]), ev.PENDING)  # 남은 게 2점일 수 있음
+
+
+class TextFilterTests(unittest.TestCase):
+    """실제 데이터에서 본 모양들로 거르기 규칙을 확인한다."""
+
+    def test_links_and_promo_only_is_short(self):
+        self.assertEqual(textfilter.filter_reason(
+            "#673 Celebrating Yourself Ahead Of Time : Life Coaching / Mindset",
+            "Get instant access to the Why You Aren’t Taking Action Video :\xa0 successbykayla.com"), "short")
+        self.assertEqual(textfilter.filter_reason(
+            "quick tips: how to become detached",
+            "📱 join our community: https://discord.gg/x Watch the full video on my YouTube: https://www.youtube.com/c "
+            "My Instagram: https://www.instagram.com/tamkaur/ ALL MY LINKS: https://stan.store/tamkaur"), "short")
+        self.assertEqual(textfilter.filter_reason("Anabel Alonso - Sin fundamento", ""), "short")
+        self.assertEqual(textfilter.filter_reason("Title", None), "short")
+
+    def test_spanish_is_not_english(self):
+        self.assertEqual(textfilter.filter_reason(
+            "David Navarro - Noches CC Vigo",
+            "Con la presencia de David Navarro, que interpretó en un gran teatro un texto con lo mejor de sus años "
+            "en Comedy Central. Ya saben: Energía, indignación e inteligencia a partes iguales."), "not_en")
+        self.assertEqual(textfilter.filter_reason("제목", "한국어나 다른 문자로만 된 쇼노트는 라틴 문자가 아니라서 영어가 아님으로 "
+                                                         "친다. 지금 데이터에는 없다. " * 2), "not_en")
+
+    def test_terse_english_passes(self):
+        # 흔한 영어 단어가 적은 기사체도 영어로 본다
+        self.assertIsNone(textfilter.filter_reason(
+            "Jim Acosta & John Bresnahan",
+            "The Jim Acosta Show’s Jim Acosta examines Trump’s Nobel Prize claims. Punchbowl News’ John Bresnahan "
+            "details the chaos in Speaker Mike Johnson’s Congress. See omnystudio.com/listener for privacy information."))
+
+    def test_content_before_promo_is_kept(self):
+        desc = ("Chris\xa0Williamson\xa0is a podcaster, YouTuber, and host of the \"Modern Wisdom\" podcast. "
+                "See him live on his \"Mostly Wise\" tour. https://chriswillx.com/modernwisdom Perplexity: Download "
+                "the app at https://pplx.ai/rogan. Buy 1 Get 1 Free Trucker Hat with code ROGAN at https://ha.com")
+        content = textfilter.clean_content(desc)
+        self.assertIn("is a podcaster, YouTuber, and host", content)          # 'YouTuber' 는 홍보가 아님
+        self.assertNotIn("ROGAN", content)
+        self.assertNotIn("http", content)
+        self.assertIsNone(textfilter.filter_reason("#2418 - Chris Williamson", desc))
+        glued = ("Sometimes you just be slumping tbh and that's okay. How to move through a not so motivated period, "
+                 "feel less guilty about it, and get inspired again Follow us on Instagram @girlswithgoals")
+        self.assertIn("feel less guilty about it, and get inspired again", textfilter.clean_content(glued))
 
 
 class RubricTests(unittest.TestCase):
@@ -199,7 +243,8 @@ class EvalDbTests(DbCase):
         text = "\n".join(a.lines)
         self.assertIn("① 나 연애 조언 상담이 필요해 / I need relationship advice", text)
         self.assertIn("연애·관계 고민을 다루고 조언이 있음", text)        # ① 기준
-        self.assertIn("쇼노트로 내용을 알 수 없으면 제목·채널로 판단한다. 제목·채널로도 모르겠으면 0", text)  # 공통 기준
+        self.assertIn("쇼노트가 링크·홍보뿐이거나 비어 있어서 에피소드 내용을 확인할 수 없으면, 제목이 맞아 보여도 0 "
+                      "(내용을 모르는 걸 추천하면 안 되므로)", text)  # 공통 기준
         self.assertIn("기준 없음 — RUBRIC.md 에 9번이 없어 건너뜀", text)
         self.assertEqual(self.q("select count(*) from mix.judgments where question_no <> 1"), 0)
 
@@ -283,8 +328,8 @@ class EvalDbTests(DbCase):
             ev.save_judgment(self.conn, 1, eid, 0)
 
         t = ev.compare_table(ev.report_rows(self.conn))
-        self.assertEqual(set(t), {(E5.hf_name, "ko"), (E5.hf_name, "en")})
-        ko, en = t[(E5.hf_name, "ko")], t[(E5.hf_name, "en")]
+        self.assertEqual(set(t), {(E5.hf_name, "ko", False), (E5.hf_name, "en", False)})  # 실행한 조합만
+        ko, en = t[(E5.hf_name, "ko", False)], t[(E5.hf_name, "en", False)]
         self.assertEqual(set(ko), {1, 2})                              # 자유 질문은 없음
         self.assertEqual(ko[1]["run_id"], ko1)                         # 최근 실행
         self.assertEqual((ko[1]["scores"], ko[1]["verdict"], ko[1]["zeros"], ko[1]["twos"]),
@@ -293,6 +338,42 @@ class EvalDbTests(DbCase):
         self.assertEqual((ko[2]["scores"], ko[2]["verdict"], ko[2]["zeros"], ko[2]["twos"], ko[2]["unjudged"]),
                          ([2, 0, 2, None, None], ev.FAIL, 1, 2, 2))
         self.assertNotIn(2, en)
+
+    # ---------- 검색 거르기 ----------
+
+    def test_filtered_search_excludes_and_records(self):
+        plain, _ = self.search(1)
+        top = self.episodes(plain)
+        exclude = {top[0]: "short", top[2]: "not_en"}
+        run_id, rows = ev.search_with_vector(self.conn, E5, self.encode([Q1])[0], Q1, 5, "ko", 1, exclude)
+        got = [r[1] for r in rows]
+        self.assertTrue(set(got).isdisjoint(exclude))
+        self.assertEqual(got[:3], [top[1], top[3], top[4]])                 # 나머지 순서는 그대로
+        self.assertEqual({r[0] for r in self.conn.execute(
+            "select distinct filtered from mix.eval_runs where run_id = %s", (run_id,))}, {True})
+        self.assertEqual({r[0] for r in self.conn.execute(
+            "select distinct filtered from mix.eval_runs where run_id = %s", (plain,))}, {False})
+        same, _ = ev.search_with_vector(self.conn, E5, self.encode([Q1])[0], Q1, 5, "ko", 1, {})  # 빈 거르기
+        self.assertEqual(self.episodes(same), top)
+        self.assertTrue(self.q("select bool_and(filtered) from mix.eval_runs where run_id = %s", (same,)))
+
+        t = ev.compare_table(ev.report_rows(self.conn))
+        self.assertEqual(set(t), {(E5.hf_name, "ko", False), (E5.hf_name, "ko", True)})  # 거르기는 따로 칸
+        self.assertEqual(t[(E5.hf_name, "ko", True)][1]["run_id"], same)
+
+    def test_filtered_column_added_to_old_eval_runs(self):
+        self.search(1)
+        self.conn.execute("alter table mix.eval_runs drop column filtered")
+        mixdb.ensure_schema(self.conn)                                       # 없던 칸이 생기고
+        self.assertEqual(self.q("select count(*) from mix.eval_runs where filtered = false"), 5)  # 옛 줄은 false
+
+    def test_excluded_episodes_on_db(self):
+        eid = self.ids[0]
+        # description_text 는 description 에서 만들어지는 칸이라 description 을 바꾼다
+        self.conn.execute("update public.episodes set description = %s where episode_id = %s",
+                          ("Listen at https://example.com/x Follow us on Instagram: @show", eid))
+        ex = textfilter.excluded_episodes(self.conn)
+        self.assertEqual(ex.get(eid), "short")
 
     # ---------- embed_all: 끊겨도 이어짐 ----------
 

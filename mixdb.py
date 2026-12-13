@@ -74,8 +74,10 @@ create table if not exists mix.eval_runs (
     rank        int  not null check (rank >= 1),
     episode_id  bigint not null,
     similarity  real not null,
+    filtered    boolean not null default false,  -- 검색 거르기(textfilter.py)를 썼는가
     unique (run_id, rank)
 );
+alter table mix.eval_runs add column if not exists filtered boolean not null default false;
 grant usage on schema mix to {reader};
 grant select on all tables in schema mix to {reader};
 alter default privileges for role podcast in schema mix grant select on tables to {reader};

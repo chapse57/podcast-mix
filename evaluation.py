@@ -90,9 +90,10 @@ def load_rubric(path=RUBRIC_PATH):
 
 # ---------- 검색 ----------
 
-def search_with_vector(conn, spec, qvec, question, top=5, mode="ko", question_no=None):
+def search_with_vector(conn, spec, qvec, question, top=5, mode="ko", question_no=None, exclude=None):
     """질문 벡터로 가까운 에피소드 top 개를 찾아 mix.eval_runs 에 남긴다. (run_id, 결과 줄들)을 돌려준다.
-    question 은 실제 보낸 문장, question_no 는 RUBRIC.md 번호(없으면 판정하지 않는 자유 질문)."""
+    question 은 실제 보낸 문장, question_no 는 RUBRIC.md 번호(없으면 판정하지 않는 자유 질문).
+    exclude 를 주면(검색 거르기) 그 episode_id 들을 빼고 찾고, eval_runs.filtered 를 true 로 남긴다."""
     vec = mixdb.vector_literal(qvec)
     rows = conn.execute(
         f"""select e.episode_id, coalesce(s.title, '(채널 없음)'), e.title,
@@ -100,18 +101,18 @@ def search_with_vector(conn, spec, qvec, question, top=5, mode="ko", question_no
             from mix.{spec.table} v
             join public.episodes e on e.episode_id = v.episode_id
             left join public.shows s on s.trackid = e.show_trackid
-            where v.model = %s
+            where v.model = %s and not (v.episode_id = any(%s::bigint[]))
             order by v.embedding <=> %s::mix.vector
             limit %s""",
-        (vec, spec.hf_name, vec, top)).fetchall()
+        (vec, spec.hf_name, list(exclude or ()), vec, top)).fetchall()
     run_id = uuid.uuid4()
     snap = mixdb.latest_snapshot_id(conn)
     with conn.transaction(), conn.cursor() as cur:
         cur.executemany(
             """insert into mix.eval_runs (run_id, snapshot_id, model, question_no, query_mode, question, rank,
-                                          episode_id, similarity)
-               values (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
-            [(run_id, snap, spec.hf_name, question_no, mode, question, rank, eid, sim)
+                                          episode_id, similarity, filtered)
+               values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+            [(run_id, snap, spec.hf_name, question_no, mode, question, rank, eid, sim, exclude is not None)
              for rank, (eid, _, _, sim) in enumerate(rows, 1)])
     return run_id, [(rank, *row) for rank, row in enumerate(rows, 1)]
 
@@ -260,9 +261,9 @@ def verdict(scores):
 
 
 def report_rows(conn, top=TOP_FOR_REPORT):
-    """실행(run_id)마다: 시각, 모델, 질문 번호, 방식, 문장, 상위 점수 목록(None = 미판정), 판정, 미판정 수."""
+    """실행(run_id)마다: 시각, 모델, 질문 번호, 방식, 거르기, 문장, 상위 점수 목록(None = 미판정), 판정, 미판정 수."""
     rows = conn.execute(
-        """select r.run_id, min(r.ran_at), r.model, r.question_no, r.query_mode, r.question,
+        """select r.run_id, min(r.ran_at), r.model, r.question_no, r.query_mode, bool_or(r.filtered), r.question,
                   array_agg(j.score order by r.rank)
            from mix.eval_runs r
            left join mix.judgments j on j.question_no = r.question_no and j.episode_id = r.episode_id
@@ -270,20 +271,21 @@ def report_rows(conn, top=TOP_FOR_REPORT):
            group by r.run_id, r.model, r.question_no, r.query_mode, r.question
            order by min(r.ran_at), r.run_id""", (top,)).fetchall()
     return [{"run_id": run_id, "ran_at": ran_at, "model": model, "question_no": no, "mode": mode,
-             "question": q, "scores": scores, "verdict": verdict(scores),
+             "filtered": filtered, "question": q, "scores": scores, "verdict": verdict(scores),
              "unjudged": sum(x is None for x in scores)}
-            for run_id, ran_at, model, no, mode, q, scores in rows]
+            for run_id, ran_at, model, no, mode, filtered, q, scores in rows]
 
 
 def compare_table(rows):
-    """(모델, 방식)별·질문 번호별로 가장 최근 실행의 점수·판정·0점 수·2점 수.
-    돌려주는 값: {(model, mode): {question_no: {...}}}. 번호 없는 자유 질문은 뺀다."""
+    """(모델, 방식, 거르기)별·질문 번호별로 가장 최근 실행의 점수·판정·0점 수·2점 수.
+    돌려주는 값: {(model, mode, filtered): {question_no: {...}}}. 실제로 실행한 조합만 생긴다.
+    번호 없는 자유 질문은 뺀다."""
     table = {}
     for r in rows:  # report_rows 는 시각순이라 나중 실행이 덮어쓴다
         if r["question_no"] is None:
             continue
         s = r["scores"]
-        table.setdefault((r["model"], r["mode"]), {})[r["question_no"]] = {
+        table.setdefault((r["model"], r["mode"], r["filtered"]), {})[r["question_no"]] = {
             "scores": s, "verdict": r["verdict"], "unjudged": r["unjudged"],
             "zeros": sum(x == 0 for x in s), "twos": sum(x == 2 for x in s), "run_id": r["run_id"]}
     return table
