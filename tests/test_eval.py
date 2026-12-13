@@ -1,4 +1,4 @@
-"""검색·판정·보고와 embed_all 시험. podcast_test 에서 가짜 벡터로 한다."""
+"""검색·판정·보고, 질문 번호로 옮기기, embed_all 시험. podcast_test 에서 가짜 벡터로 한다."""
 
 import shutil
 import tempfile
@@ -10,12 +10,14 @@ from tests.test_embed import fake_encoder
 
 import embed_all  # noqa: E402
 import evaluation as ev  # noqa: E402
+import migrate_question_no as mig  # noqa: E402
 import mixdb  # noqa: E402
 from embedding import MODELS  # noqa: E402
 
 SRC_DUMP = DUMP_DIR / "test-eval-src.dump"
 E5 = MODELS["e5-small"]
-Q1, Q2 = "나 연애 조언 상담이 필요해", "출퇴근길에 가볍게 웃을 수 있는 거 틀어줘"
+RUBRIC = ev.load_rubric()
+Q1, Q2, Q3 = (RUBRIC.get(n).ko for n in (1, 2, 3))
 
 
 class Scripted:
@@ -34,6 +36,11 @@ class Scripted:
         self.lines.append(line)
 
 
+def answers(xs):
+    s = Scripted(list(xs) + ["q"])
+    return s.ask, s.out
+
+
 class VerdictTests(unittest.TestCase):
 
     def test_rules(self):
@@ -49,20 +56,28 @@ class VerdictTests(unittest.TestCase):
 class RubricTests(unittest.TestCase):
 
     def test_parse_real_rubric(self):
-        r = ev.load_rubric()
-        self.assertEqual([(n, q) for n, q, _ in r.questions], [
-            (1, "나 연애 조언 상담이 필요해"),
-            (2, "출퇴근길에 가볍게 웃을 수 있는 거 틀어줘"),
-            (3, "요즘 의욕이 없는데 동기부여 되는 얘기 듣고 싶어")])
-        c = r.criteria("출퇴근길에 가볍게 웃을 수 있는 거 틀어줘")
+        self.assertEqual([(q.no, q.ko, q.en) for q in RUBRIC.questions], [
+            (1, "나 연애 조언 상담이 필요해", "I need relationship advice"),
+            (2, "출퇴근길에 가볍게 웃을 수 있는 거 틀어줘", "something light and funny to listen to on my commute"),
+            (3, "요즘 의욕이 없는데 동기부여 되는 얘기 듣고 싶어",
+             "I've been feeling unmotivated lately and want to hear something motivating")])
+        c = RUBRIC.criteria(2)
         self.assertIn("영어나 한국어가 아니면 0", c)
         self.assertIn("- 2: 웃기거나 유쾌한 분위기가 중심", c)
-        self.assertNotIn("연애와 무관", c)                         # 다른 질문 기준은 안 섞임
-        self.assertIsNone(r.criteria("없는 질문"))
-        self.assertEqual(r.question(3), "요즘 의욕이 없는데 동기부여 되는 얘기 듣고 싶어")
+        self.assertNotIn("연애와 무관", c)          # 다른 질문 기준은 안 섞임
+        self.assertNotIn("영어 질문:", c)           # 영어 문장은 기준 글이 아님
+        self.assertIsNone(RUBRIC.criteria(9))
+        self.assertEqual(RUBRIC.get(3).text("en"),
+                         "I've been feeling unmotivated lately and want to hear something motivating")
+        self.assertEqual(RUBRIC.number_of("I need relationship advice"), 1)
+        self.assertEqual(RUBRIC.number_of(Q2), 2)
+        self.assertIsNone(RUBRIC.number_of("아무 문장"))
+        with self.assertRaises(SystemExit):
+            RUBRIC.get(9)
 
 
-class EvalDbTests(unittest.TestCase):
+class DbCase(unittest.TestCase):
+    """podcast_test + 가짜 동기화 + e5 가짜 벡터 50개."""
 
     @classmethod
     def setUpClass(cls):
@@ -88,30 +103,39 @@ class EvalDbTests(unittest.TestCase):
             if p != SRC_DUMP:
                 p.unlink()
 
-    def search(self, q, top=5):
-        return ev.search_with_vector(self.conn, E5, self.encode([q])[0], q, top=top)
+    def search(self, no, lang="ko", top=5, vec_text=None):
+        """RUBRIC.md no 번 질문을 lang 문장으로 검색. vec_text 를 주면 그 글의 벡터를 쓴다(결과를 겹치게 할 때)."""
+        text = RUBRIC.get(no).text(lang)
+        return ev.search_with_vector(self.conn, E5, self.encode([vec_text or text])[0], text, top, lang, no)
+
+    def episodes(self, run_id):
+        return [r[0] for r in self.conn.execute("select episode_id from mix.eval_runs where run_id = %s "
+                                                "order by rank", (run_id,))]
 
     def q(self, sql, params=()):
         return self.conn.execute(sql, params).fetchone()[0]
 
+
+class EvalDbTests(DbCase):
+
     # ---------- 검색 기록 ----------
 
     def test_search_records_run(self):
-        run_id, rows = self.search(Q1)
+        run_id, rows = self.search(2, "en")
         self.assertEqual([r[0] for r in rows], [1, 2, 3, 4, 5])
         sims = [r[4] for r in rows]
         self.assertEqual(sims, sorted(sims, reverse=True))
         self.assertTrue(all(r[1] in self.ids for r in rows))      # 벡터 있는 것만 나옴
         self.assertTrue(all(r[2] and r[3] for r in rows))         # 채널명·제목
-        saved = self.conn.execute("select rank, episode_id, model, query_mode, question from mix.eval_runs "
-                                  "where run_id = %s order by rank", (run_id,)).fetchall()
-        self.assertEqual(saved, [(r[0], r[1], E5.hf_name, "ko", Q1) for r in rows])
+        saved = self.conn.execute("select rank, episode_id, model, question_no, query_mode, question "
+                                  "from mix.eval_runs where run_id = %s order by rank", (run_id,)).fetchall()
+        self.assertEqual(saved, [(r[0], r[1], E5.hf_name, 2, "en", RUBRIC.get(2).en) for r in rows])
 
     # ---------- 판정 재사용 ----------
 
     def test_judgment_reuse(self):
-        self.search(Q1)
-        self.search(Q1)  # 같은 질문 두 번 → 같은 5개
+        self.search(1)
+        self.search(1)  # 같은 질문 두 번 → 같은 5개
         self.assertEqual(len(ev.pending_judgments(self.conn)), 5)  # 겹치면 한 번만
 
         a = Scripted(["2", "q"])                                   # 하나 매기고 그만
@@ -130,104 +154,145 @@ class EvalDbTests(unittest.TestCase):
         self.assertEqual(ev.judge_loop(self.conn, d.ask, d.out), 0)
         self.assertEqual(d.asked, 0)
 
-        self.search(Q1)                                             # 다시 검색해도 안 물음
+        self.search(1)                                              # 다시 검색해도 안 물음
         self.assertEqual(ev.pending_judgments(self.conn), [])
-        self.search(Q2)                                             # 다른 질문이면 같은 에피소드도 새로 물음
+        self.search(2, vec_text=Q1)                                 # 번호가 다르면 같은 에피소드도 새로 물음
         self.assertEqual(len(ev.pending_judgments(self.conn)), 5)
 
+    def test_ko_and_en_share_judgments(self):
+        ko_run, _ = self.search(1, "ko")
+        en_run, _ = self.search(1, "en", vec_text=Q1)               # 영어 문장, 같은 결과
+        self.assertEqual(self.episodes(ko_run), self.episodes(en_run))
+        self.assertEqual(len(ev.pending_judgments(self.conn)), 5)  # 10개가 아니라 5개
+        ev.judge_loop(self.conn, *answers(["2", "1", "1", "0", "1"]))
+        self.assertEqual(ev.pending_judgments(self.conn), [])
+
+        rep = {r["run_id"]: r for r in ev.report_rows(self.conn)}
+        self.assertEqual(rep[ko_run]["scores"], [2, 1, 1, 0, 1])
+        self.assertEqual(rep[en_run]["scores"], [2, 1, 1, 0, 1])    # 영어 실행도 같은 판정
+        self.assertEqual((rep[en_run]["mode"], rep[en_run]["question_no"]), ("en", 1))
+
+        en2_run, _ = self.search(1, "en", top=10)                  # 다른 결과: 처음 보는 것만 묻는다
+        new = set(self.episodes(en2_run)) - set(self.episodes(ko_run))
+        self.assertEqual({e for _, e in ev.pending_judgments(self.conn)}, new)
+
+    def test_free_question_not_judged(self):
+        ev.search_with_vector(self.conn, E5, self.encode(["자유"])[0], "아무 문장", 5, "ko", None)
+        self.assertEqual(ev.pending_judgments(self.conn), [])
+        a = Scripted([])
+        self.assertEqual(ev.judge_loop(self.conn, a.ask, a.out), 0)
+        self.assertIn("기준 없는 자유 질문 검색 1개는 판정하지 않음", "\n".join(a.lines))
+
     def test_eof_saves_what_was_judged(self):
-        self.search(Q1)
+        self.search(1)
         a = Scripted(["1", "2"])  # 세 번째에서 EOF(Ctrl+Z 등)
         self.assertEqual(ev.judge_loop(self.conn, a.ask, a.out), 2)
         self.assertEqual(self.q("select count(*) from mix.judgments"), 2)
 
+    # ---------- 기준 보여 주기 ----------
+
+    def test_judge_shows_rubric_and_skips_numbers_without_one(self):
+        self.search(1)
+        ev.search_with_vector(self.conn, E5, self.encode(["9번"])[0], "기준이 아직 없는 9번", 5, "ko", 9)
+        a = Scripted(["1", "q"])
+        ev.judge_loop(self.conn, a.ask, a.out)
+        text = "\n".join(a.lines)
+        self.assertIn("① 나 연애 조언 상담이 필요해 / I need relationship advice", text)
+        self.assertIn("연애·관계 고민을 다루고 조언이 있음", text)        # ① 기준
+        self.assertIn("쇼노트로 내용을 알 수 없으면 제목·채널로 판단한다. 제목·채널로도 모르겠으면 0", text)  # 공통 기준
+        self.assertIn("기준 없음 — RUBRIC.md 에 9번이 없어 건너뜀", text)
+        self.assertEqual(self.q("select count(*) from mix.judgments where question_no <> 1"), 0)
+
+    # ---------- 다시 매기기 ----------
+
+    def judge_all(self, no, scores):
+        self.search(no)
+        ev.judge_loop(self.conn, *answers(scores))
+        return self.conn.execute("select episode_id, score from mix.judgments where question_no = %s "
+                                 "order by judged_at, episode_id", (no,)).fetchall()
+
+    def test_redo_history_and_enter_keeps(self):
+        before = self.judge_all(1, ["2", "1", "1", "2", "1"])
+        self.judge_all(2, ["1", "1", "1", "1", "1"])
+        # Enter, 0 으로 바꿈, 같은 점수(1) 다시, 잘못된 입력 뒤 Enter, 그리고 그만
+        a = Scripted(["", "0", "1", "x", "", "q"])
+        self.assertEqual(ev.redo_loop(self.conn, 1, a.ask, a.out), 1)
+        self.assertIn("지금 점수: 2", "\n".join(a.lines))
+        self.assertIn("연애·관계 고민을 다루고 조언이 있음", "\n".join(a.lines))
+
+        after = dict(self.conn.execute("select episode_id, score from mix.judgments where question_no = 1"))
+        expect = dict(before)
+        expect[before[1][0]] = 0
+        self.assertEqual(after, expect)                         # Enter·같은 점수는 그대로
+        hist = self.conn.execute("select question_no, episode_id, old_score, new_score from mix.judgment_history"
+                                 ).fetchall()
+        self.assertEqual(hist, [(1, before[1][0], 1, 0)])        # 바뀐 것만 기록
+
+        ev.change_judgment(self.conn, 1, before[1][0], 2)        # 덮어써도 이전 기록은 남음
+        hist = self.conn.execute("select old_score, new_score from mix.judgment_history order by id").fetchall()
+        self.assertEqual(hist, [(1, 0), (0, 2)])
+        self.assertEqual(self.q("select count(*) from mix.judgments where question_no = 2 and score <> 1"), 0)
+
+    def test_report_uses_new_score(self):
+        self.judge_all(1, ["2", "1", "1", "1", "1"])
+        run_id = self.q("select run_id from mix.eval_runs limit 1")
+        rep = {r["run_id"]: r for r in ev.report_rows(self.conn)}
+        self.assertEqual(rep[run_id]["verdict"], ev.PASS)
+
+        ev.redo_loop(self.conn, 1, *answers(["", "", "", "", "0"]))  # 마지막을 0점으로
+        rep = {r["run_id"]: r for r in ev.report_rows(self.conn)}
+        self.assertEqual(sorted(rep[run_id]["scores"]), [0, 1, 1, 1, 2])
+        self.assertEqual(rep[run_id]["verdict"], ev.FAIL)
+
+    def test_redo_unknown_number(self):
+        with self.assertRaises(SystemExit):
+            ev.redo_loop(self.conn, 9, *answers([]))
+
     # ---------- 보고 ----------
 
     def test_report_counts_unjudged_separately(self):
-        run1, rows = self.search(Q1)
-        ev.judge_loop(self.conn, *self._answers(["2", "1", "1"]))      # 5개 중 3개만
+        run1, _ = self.search(1)
+        ev.judge_loop(self.conn, *answers(["2", "1", "1"]))         # 5개 중 3개만
         rep = {r["run_id"]: r for r in ev.report_rows(self.conn)}
         self.assertEqual(rep[run1]["scores"], [2, 1, 1, None, None])
         self.assertEqual(rep[run1]["unjudged"], 2)
-        self.assertEqual(rep[run1]["verdict"], ev.PENDING)              # 미판정을 0점으로 치지 않음
+        self.assertEqual(rep[run1]["verdict"], ev.PENDING)          # 미판정을 0점으로 치지 않음
 
-        ev.judge_loop(self.conn, *self._answers(["1", "2"]))           # run1 나머지 → 0점 없고 2점 있음
-        run2, _ = self.search(Q2, top=10)                               # 보고는 상위 5개만
-        ev.judge_loop(self.conn, *self._answers(["1", "0"]))           # 판정은 먼저 나온 순서 → run2 1·2위
-
+        ev.judge_loop(self.conn, *answers(["1", "2"]))
+        run2, _ = self.search(2, top=10)                             # 보고는 상위 5개만
+        ev.judge_loop(self.conn, *answers(["1", "0"]))              # 판정은 먼저 나온 순서 → run2 1·2위
         rep = {r["run_id"]: r for r in ev.report_rows(self.conn)}
         self.assertEqual((rep[run1]["scores"], rep[run1]["unjudged"], rep[run1]["verdict"]),
                          ([2, 1, 1, 1, 2], 0, ev.PASS))
         self.assertEqual((rep[run2]["scores"], rep[run2]["unjudged"], rep[run2]["verdict"]),
                          ([1, 0, None, None, None], 3, ev.FAIL))
 
-    @staticmethod
-    def _answers(answers):
-        s = Scripted(answers + ["q"])
-        return s.ask, s.out
+    def test_compare_table(self):
+        old_ko1, _ = self.search(1, "ko", vec_text="옛 실행")      # 나중 실행에 덮여야 함
+        ko1, _ = self.search(1, "ko")
+        ko2, _ = self.search(2, "ko")
+        en1, _ = self.search(1, "en", vec_text=Q1)                  # ko1 과 같은 결과 → 판정 공유
+        ev.search_with_vector(self.conn, E5, self.encode(["자유"])[0], "아무 문장", 5, "ko", None)  # 표에서 빠짐
+        # ko1/en1: 2 2 1 1 1 → 합격, 0점 0, 2점 2 / ko2: 2 0 ... → 불합격 / 옛 실행은 아무거나
+        for rank, eid in enumerate(self.episodes(ko1), 1):
+            ev.save_judgment(self.conn, 1, eid, 2 if rank <= 2 else 1)
+        for rank, eid in enumerate(self.episodes(ko2), 1):
+            if rank <= 3:
+                ev.save_judgment(self.conn, 2, eid, {1: 2, 2: 0, 3: 2}[rank])  # 4·5위는 미판정
+        for eid in self.episodes(old_ko1):
+            ev.save_judgment(self.conn, 1, eid, 0)
 
-    # ---------- 기준 보여 주기 ----------
-
-    def test_judge_shows_rubric_and_skips_questions_without_one(self):
-        self.search(Q1)
-        self.search("기준이 아직 없는 새 질문")
-        a = Scripted(["1", "q"])
-        ev.judge_loop(self.conn, a.ask, a.out)
-        text = "\n".join(a.lines)
-        self.assertIn("연애·관계 고민을 다루고 조언이 있음", text)        # ① 기준
-        self.assertIn("쇼노트가 링크뿐이거나 비어 있어서", text)          # 공통 기준
-        self.assertIn("기준 없음 — RUBRIC.md 에 먼저 적을 것, 건너뜀: 기준이 아직 없는 새 질문", text)
-        self.assertEqual(self.q("select count(*) from mix.judgments where question <> %s", (Q1,)), 0)
-
-    # ---------- 다시 매기기 ----------
-
-    def judge_all(self, question, scores):
-        self.search(question)
-        a = Scripted(scores + ["q"])
-        ev.judge_loop(self.conn, a.ask, a.out)
-        return self.conn.execute("select episode_id, score from mix.judgments where question = %s "
-                                 "order by judged_at, episode_id", (question,)).fetchall()
-
-    def test_redo_history_and_enter_keeps(self):
-        before = self.judge_all(Q1, ["2", "1", "1", "2", "1"])
-        self.judge_all(Q2, ["1", "1", "1", "1", "1"])
-        # Enter, 0 으로 바꿈, 같은 점수(2) 다시, 잘못된 입력 뒤 Enter, 그리고 그만
-        a = Scripted(["", "0", "1", "x", "", "q"])
-        self.assertEqual(ev.redo_loop(self.conn, 1, a.ask, a.out), 1)
-        self.assertIn("지금 점수: 2", "\n".join(a.lines))
-        self.assertIn("연애·관계 고민을 다루고 조언이 있음", "\n".join(a.lines))
-
-        after = dict(self.conn.execute("select episode_id, score from mix.judgments where question = %s",
-                                       (Q1,)).fetchall())
-        expect = dict(before)
-        expect[before[1][0]] = 0
-        self.assertEqual(after, expect)                         # Enter·같은 점수는 그대로
-        hist = self.conn.execute("select question, episode_id, old_score, new_score from mix.judgment_history"
-                                 ).fetchall()
-        self.assertEqual(hist, [(Q1, before[1][0], 1, 0)])       # 바뀐 것만 기록
-
-        ev.change_judgment(self.conn, Q1, before[1][0], 2)       # 덮어써도 이전 기록은 남음
-        hist = self.conn.execute("select old_score, new_score from mix.judgment_history order by id").fetchall()
-        self.assertEqual(hist, [(1, 0), (0, 2)])
-        q2 = self.conn.execute("select count(*) from mix.judgments where question = %s and score <> 1",
-                               (Q2,)).fetchone()[0]
-        self.assertEqual(q2, 0)                                  # 다른 질문은 안 건드림
-
-    def test_report_uses_new_score(self):
-        self.judge_all(Q1, ["2", "1", "1", "1", "1"])
-        run_id = self.conn.execute("select run_id from mix.eval_runs limit 1").fetchone()[0]
-        rep = {r["run_id"]: r for r in ev.report_rows(self.conn)}
-        self.assertEqual(rep[run_id]["verdict"], ev.PASS)
-
-        ev.redo_loop(self.conn, 1, *self._answers(["", "", "", "", "0"]))  # 5위를 0점으로
-        rep = {r["run_id"]: r for r in ev.report_rows(self.conn)}
-        self.assertEqual(rep[run_id]["scores"][:4], [2, 1, 1, 1])
-        self.assertIn(0, rep[run_id]["scores"])
-        self.assertEqual(rep[run_id]["verdict"], ev.FAIL)
-
-    def test_redo_unknown_number(self):
-        with self.assertRaises(SystemExit):
-            ev.redo_loop(self.conn, 9, *self._answers([]))
+        t = ev.compare_table(ev.report_rows(self.conn))
+        self.assertEqual(set(t), {(E5.hf_name, "ko"), (E5.hf_name, "en")})
+        ko, en = t[(E5.hf_name, "ko")], t[(E5.hf_name, "en")]
+        self.assertEqual(set(ko), {1, 2})                              # 자유 질문은 없음
+        self.assertEqual(ko[1]["run_id"], ko1)                         # 최근 실행
+        self.assertEqual((ko[1]["scores"], ko[1]["verdict"], ko[1]["zeros"], ko[1]["twos"]),
+                         ([2, 2, 1, 1, 1], ev.PASS, 0, 2))
+        self.assertEqual((en[1]["scores"], en[1]["verdict"]), ([2, 2, 1, 1, 1], ev.PASS))
+        self.assertEqual((ko[2]["scores"], ko[2]["verdict"], ko[2]["zeros"], ko[2]["twos"], ko[2]["unjudged"]),
+                         ([2, 0, 2, None, None], ev.FAIL, 1, 2, 2))
+        self.assertNotIn(2, en)
 
     # ---------- embed_all: 끊겨도 이어짐 ----------
 
@@ -252,6 +317,88 @@ class EvalDbTests(unittest.TestCase):
         self.assertEqual(mixdb.count_missing(self.conn, E5), 0)
         self.assertEqual(self.q(f"select count(*) from mix.{E5.table}"), total)  # 중복 없음
         self.assertIn(f"할 것 {total - 250}", logs[0])
+
+
+# 옮기기 전(문장 단위) 표 구조. 실제 podcast DB 에 있던 그대로
+OLD_DDL = """
+drop table mix.judgments, mix.judgment_history, mix.eval_runs;
+create table mix.judgments (
+    question text not null, episode_id bigint not null,
+    score smallint not null check (score in (0, 1, 2)),
+    judged_at timestamptz not null default now(),
+    primary key (question, episode_id));
+create table mix.judgment_history (
+    id bigserial primary key, question text not null, episode_id bigint not null,
+    old_score smallint not null check (old_score in (0, 1, 2)),
+    new_score smallint not null check (new_score in (0, 1, 2)),
+    changed_at timestamptz not null default now());
+create table mix.eval_runs (
+    id bigserial primary key, run_id uuid not null, ran_at timestamptz not null default now(),
+    snapshot_id bigint not null references mix.snapshots(id), model text not null,
+    query_mode text not null check (query_mode in ('ko', 'en')), question text not null,
+    rank int not null check (rank >= 1), episode_id bigint not null, similarity real not null,
+    unique (run_id, rank));
+"""
+
+
+class MigrationTests(DbCase):
+    """podcast DB 와 같은 모양(질문 3개 × 5개 판정 15개, 기록 2개)을 옛 구조로 만들고 옮긴다."""
+
+    SCORES = {Q1: [2, 0, 2, 2, 2], Q2: [0, 0, 1, 1, 0], Q3: [0, 0, 0, 0, 0]}
+
+    def setUp(self):
+        super().setUp()
+        self.conn.execute(OLD_DDL)
+        snap = mixdb.latest_snapshot_id(self.conn)
+        for k, (q, scores) in enumerate(self.SCORES.items()):
+            eids = self.ids[k * 5:(k + 1) * 5]
+            for rank, (eid, s) in enumerate(zip(eids, scores), 1):
+                self.conn.execute("insert into mix.eval_runs (run_id, snapshot_id, model, query_mode, question, rank, "
+                                  "episode_id, similarity) values (%s, %s, %s, 'ko', %s, %s, %s, 0.8)",
+                                  (f"00000000-0000-0000-0000-00000000000{k}", snap, E5.hf_name, q, rank, eid))
+                self.conn.execute("insert into mix.judgments (question, episode_id, score) values (%s, %s, %s)",
+                                  (q, eid, s))
+        self.conn.execute("insert into mix.judgment_history (question, episode_id, old_score, new_score) values "
+                          "(%s, %s, 1, 0), (%s, %s, 2, 0)", (Q1, self.ids[1], Q2, self.ids[5]))
+        self.old_report = sorted((r[3], r[4]) for r in self.conn.execute(mig.OLD_REPORT_SQL))
+
+    def test_migrate_keeps_scores_and_report(self):
+        self.assertTrue(mixdb.is_old_judgment_schema(self.conn))
+        with self.assertRaisesRegex(RuntimeError, "옛 구조"):
+            mixdb.ensure_schema(self.conn)                         # 옛 구조에서는 다른 도구가 멈춘다
+
+        s = mig.migrate(self.conn, RUBRIC, log=lambda *_: None)
+        self.assertEqual((s["judgments"], s["history"], s["runs"]), (15, 2, 3))
+        self.assertFalse(mixdb.is_old_judgment_schema(self.conn))
+
+        after = {(n, e): sc for n, e, sc in self.conn.execute("select question_no, episode_id, score from mix.judgments")}
+        expect = {}
+        for k, (q, scores) in enumerate(self.SCORES.items()):
+            for eid, sc in zip(self.ids[k * 5:(k + 1) * 5], scores):
+                expect[(k + 1, eid)] = sc
+        self.assertEqual(after, expect)                                  # 점수 15개 그대로
+        self.assertEqual(self.conn.execute("select question_no, episode_id, old_score, new_score "
+                                           "from mix.judgment_history order by id").fetchall(),
+                         [(1, self.ids[1], 1, 0), (2, self.ids[5], 2, 0)])
+        new_report = sorted((r["question"], r["scores"]) for r in ev.report_rows(self.conn))
+        self.assertEqual(new_report, self.old_report)                     # 보고 그대로
+        self.assertEqual([r["verdict"] for r in sorted(ev.report_rows(self.conn), key=lambda r: r["question_no"])],
+                         [ev.FAIL, ev.FAIL, ev.FAIL])
+
+        mixdb.ensure_schema(self.conn)                                   # 옮긴 뒤엔 정상
+        self.assertIsNone(mig.migrate(self.conn, RUBRIC, log=lambda *_: None))  # 두 번째는 할 일 없음
+        ev.save_judgment(self.conn, 1, self.ids[40], 2)                  # 새 구조로 쓰기
+        self.assertEqual(self.q("select count(*) from mix.judgments"), 16)
+
+    def test_unknown_question_rolls_back(self):
+        snap = mixdb.latest_snapshot_id(self.conn)
+        self.conn.execute("insert into mix.eval_runs (run_id, snapshot_id, model, query_mode, question, rank, "
+                          "episode_id, similarity) values (gen_random_uuid(), %s, %s, 'ko', 'RUBRIC 에 없는 문장', 1, %s, 0.5)",
+                          (snap, E5.hf_name, self.ids[0]))
+        with self.assertRaisesRegex(mig.MigrationError, "RUBRIC.md 에 없는 질문 문장"):
+            mig.migrate(self.conn, RUBRIC, log=lambda *_: None)
+        self.assertTrue(mixdb.is_old_judgment_schema(self.conn))         # 아무것도 안 바뀜
+        self.assertEqual(self.q("select count(*) from mix.judgments"), 15)
 
 
 if __name__ == "__main__":

@@ -46,20 +46,21 @@ create table if not exists mix.{spec.table} (
 SCHEMA_SQL = SNAPSHOTS_DDL + """
 create extension if not exists vector with schema mix;
 """ + "".join(_vector_table_ddl(s) for s in MODELS.values()) + """
+-- 판정 단위는 (질문 번호, 에피소드). 번호는 RUBRIC.md 의 ①②③. 한국어로 찾든 영어로 찾든 같은 판정을 쓴다
 create table if not exists mix.judgments (
-    question   text not null,
-    episode_id bigint not null,
-    score      smallint not null check (score in (0, 1, 2)),
-    judged_at  timestamptz not null default now(),
-    primary key (question, episode_id)
+    question_no smallint not null check (question_no >= 1),
+    episode_id  bigint not null,
+    score       smallint not null check (score in (0, 1, 2)),
+    judged_at   timestamptz not null default now(),
+    primary key (question_no, episode_id)
 );
 create table if not exists mix.judgment_history (
-    id         bigserial primary key,
-    question   text not null,
-    episode_id bigint not null,
-    old_score  smallint not null check (old_score in (0, 1, 2)),
-    new_score  smallint not null check (new_score in (0, 1, 2)),
-    changed_at timestamptz not null default now()
+    id          bigserial primary key,
+    question_no smallint not null check (question_no >= 1),
+    episode_id  bigint not null,
+    old_score   smallint not null check (old_score in (0, 1, 2)),
+    new_score   smallint not null check (new_score in (0, 1, 2)),
+    changed_at  timestamptz not null default now()
 );
 create table if not exists mix.eval_runs (
     id          bigserial primary key,
@@ -67,8 +68,9 @@ create table if not exists mix.eval_runs (
     ran_at      timestamptz not null default now(),
     snapshot_id bigint not null references mix.snapshots(id),
     model       text not null,
+    question_no smallint check (question_no >= 1),  -- RUBRIC.md 번호. 없으면 기준 없는 자유 질문(판정 안 함)
     query_mode  text not null check (query_mode in ('ko', 'en')),
-    question    text not null,
+    question    text not null,            -- 실제 보낸 문장
     rank        int  not null check (rank >= 1),
     episode_id  bigint not null,
     similarity  real not null,
@@ -80,7 +82,16 @@ alter default privileges for role podcast in schema mix grant select on tables t
 """.format(reader=READER_ROLE)
 
 
+def is_old_judgment_schema(conn):
+    """판정이 아직 '질문 문장' 단위(옛 구조)인가."""
+    return conn.execute("""select exists (select 1 from information_schema.columns
+                           where table_schema = 'mix' and table_name = 'judgments'
+                             and column_name = 'question')""").fetchone()[0]
+
+
 def ensure_schema(conn):
+    if is_old_judgment_schema(conn):
+        raise RuntimeError("mix.judgments 가 옛 구조(질문 문장 단위). migrate_question_no.py 를 먼저 돌릴 것")
     with conn.transaction():
         conn.execute(SCHEMA_SQL)
 

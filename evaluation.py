@@ -1,6 +1,8 @@
 """검색·판정·보고의 본체. search.py / judge.py / report.py 는 이것을 부르는 얇은 명령이다.
 
-합격 규칙(질문 하나의 상위 5개): 0점이 없고 2점이 하나 이상. 판정 안 된 것은 0점으로 치지 않고 '미판정'으로 따로 센다.
+판정 단위는 (질문 번호, 에피소드). 번호는 RUBRIC.md 의 ①②③ 이고, 한국어(ko)로 찾든 영어(en)로 찾든
+같은 에피소드면 같은 판정을 쓴다.
+합격 규칙(실행 하나의 상위 5개): 0점이 없고 2점이 하나 이상. 판정 안 된 것은 0점으로 치지 않고 '미판정'으로 따로 센다.
 """
 
 import re
@@ -13,57 +15,84 @@ import mixdb
 TOP_FOR_REPORT = 5
 PASS, FAIL, PENDING = "합격", "불합격", "미정"
 RUBRIC_PATH = Path(__file__).resolve().parent / "RUBRIC.md"
+CIRCLED = "①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳"
 
 
 # ---------- 채점 기준 (RUBRIC.md) ----------
 
+@dataclass(frozen=True)
+class Question:
+    no: int
+    ko: str
+    en: str | None
+    criteria: str  # 이 질문만의 기준
+
+    def text(self, lang):
+        if lang == "en" and not self.en:
+            raise SystemExit(f"{self.no}번 질문에 영어 문장이 없음 (RUBRIC.md 에 '영어 질문:' 줄을 적을 것)")
+        return self.en if lang == "en" else self.ko
+
+    @property
+    def label(self):
+        return f"{CIRCLED[self.no - 1]} {self.ko}" + (f" / {self.en}" if self.en else "")
+
+
 @dataclass
 class Rubric:
     common: str
-    questions: list  # [(번호, 질문, 기준 글)] — 번호는 ①②③… 순서
+    questions: list
 
-    def criteria(self, question):
-        """그 질문의 기준(공통 + 질문별). 기준이 없는 질문이면 None."""
-        for _, q, text in self.questions:
-            if q == question:
-                return f"[공통]\n{self.common}\n[이 질문]\n{text}"
-        return None
+    def find(self, no):
+        return next((q for q in self.questions if q.no == no), None)
 
-    def question(self, number):
-        for n, q, _ in self.questions:
-            if n == number:
-                return q
-        raise SystemExit(f"RUBRIC.md 에 {number}번 질문이 없음 (있는 번호: {[n for n, _, _ in self.questions]})")
+    def get(self, no):
+        q = self.find(no)
+        if q is None:
+            raise SystemExit(f"RUBRIC.md 에 {no}번 질문이 없음 (있는 번호: {[x.no for x in self.questions]})")
+        return q
+
+    def criteria(self, no):
+        """공통 + 그 질문의 기준. 기준이 없는 번호면 None."""
+        q = self.find(no)
+        return None if q is None else f"[공통]\n{self.common}\n[이 질문]\n{q.criteria}"
+
+    def number_of(self, text):
+        """문장이 RUBRIC.md 의 한국어·영어 질문과 같으면 그 번호."""
+        return next((q.no for q in self.questions if text in (q.ko, q.en)), None)
 
 
 def load_rubric(path=RUBRIC_PATH):
-    """'## 공통' 과 '## ① 질문' 같은 절을 읽는다. ①=1, ②=2 …"""
-    common, questions, cur = "", [], None
+    """'## 공통', '## ① 질문' 절과 그 아래 '영어 질문: ...' 줄을 읽는다. ①=1, ②=2 …"""
+    common, questions, cur = [], [], None
     for line in Path(path).read_text(encoding="utf-8").splitlines():
-        m = re.match(r"^##\s+(.+?)\s*$", line)
+        line = line.strip()
+        m = re.match(r"^##\s+(.+)$", line)
         if m:
-            head = m.group(1)
+            head = m.group(1).strip()
             if head == "공통":
-                cur = ["common"]
-            elif "①" <= head[0] <= "⑳":   # ①~⑳
-                cur = [ord(head[0]) - 0x2460 + 1, head[1:].strip(), []]
+                cur = common
+            elif head[0] in CIRCLED:
+                cur = {"no": CIRCLED.index(head[0]) + 1, "ko": head[1:].strip(), "en": None, "lines": []}
                 questions.append(cur)
             else:
                 cur = None
+        elif not line or cur is None:
             continue
-        if cur is None or not line.strip():
-            continue
-        if cur[0] == "common":
-            common += ("\n" if common else "") + line.strip()
+        elif cur is common:
+            common.append(line)
+        elif line.startswith("영어 질문:"):
+            cur["en"] = line.split(":", 1)[1].strip()
         else:
-            cur[2].append(line.strip())
-    return Rubric(common, [(n, q, "\n".join(lines)) for n, q, lines in questions])
+            cur["lines"].append(line)
+    return Rubric("\n".join(common),
+                  [Question(q["no"], q["ko"], q["en"], "\n".join(q["lines"])) for q in questions])
 
 
 # ---------- 검색 ----------
 
-def search_with_vector(conn, spec, qvec, question, top=5, mode="ko"):
-    """질문 벡터로 가까운 에피소드 top 개를 찾아 mix.eval_runs 에 남긴다. (run_id, 결과 줄들)을 돌려준다."""
+def search_with_vector(conn, spec, qvec, question, top=5, mode="ko", question_no=None):
+    """질문 벡터로 가까운 에피소드 top 개를 찾아 mix.eval_runs 에 남긴다. (run_id, 결과 줄들)을 돌려준다.
+    question 은 실제 보낸 문장, question_no 는 RUBRIC.md 번호(없으면 판정하지 않는 자유 질문)."""
     vec = mixdb.vector_literal(qvec)
     rows = conn.execute(
         f"""select e.episode_id, coalesce(s.title, '(채널 없음)'), e.title,
@@ -79,9 +108,10 @@ def search_with_vector(conn, spec, qvec, question, top=5, mode="ko"):
     snap = mixdb.latest_snapshot_id(conn)
     with conn.transaction(), conn.cursor() as cur:
         cur.executemany(
-            """insert into mix.eval_runs (run_id, snapshot_id, model, query_mode, question, rank, episode_id, similarity)
-               values (%s, %s, %s, %s, %s, %s, %s, %s)""",
-            [(run_id, snap, spec.hf_name, mode, question, rank, eid, sim)
+            """insert into mix.eval_runs (run_id, snapshot_id, model, question_no, query_mode, question, rank,
+                                          episode_id, similarity)
+               values (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+            [(run_id, snap, spec.hf_name, question_no, mode, question, rank, eid, sim)
              for rank, (eid, _, _, sim) in enumerate(rows, 1)])
     return run_id, [(rank, *row) for rank, row in enumerate(rows, 1)]
 
@@ -89,12 +119,14 @@ def search_with_vector(conn, spec, qvec, question, top=5, mode="ko"):
 # ---------- 판정 ----------
 
 def pending_judgments(conn):
-    """eval_runs 에 나왔지만 판정이 없는 (질문, episode_id). 처음 나온 순서대로, 겹치면 한 번만."""
+    """eval_runs 에 나왔지만 판정이 없는 (질문 번호, episode_id). 처음 나온 순서대로, 겹치면 한 번만.
+    ko 로 나왔든 en 으로 나왔든 같은 번호·에피소드는 하나로 친다."""
     return conn.execute(
-        """select r.question, r.episode_id from mix.eval_runs r
-           where not exists (select 1 from mix.judgments j
-                             where j.question = r.question and j.episode_id = r.episode_id)
-           group by r.question, r.episode_id
+        """select r.question_no, r.episode_id from mix.eval_runs r
+           where r.question_no is not null
+             and not exists (select 1 from mix.judgments j
+                             where j.question_no = r.question_no and j.episode_id = r.episode_id)
+           group by r.question_no, r.episode_id
            order by min(r.id)""").fetchall()
 
 
@@ -110,31 +142,31 @@ def episode_card(conn, episode_id, chars=400):
     return show, title, desc[:chars] + ("…" if len(desc) > chars else "")
 
 
-def save_judgment(conn, question, episode_id, score):
-    conn.execute("""insert into mix.judgments (question, episode_id, score) values (%s, %s, %s)
-                    on conflict (question, episode_id) do nothing""", (question, episode_id, score))
+def save_judgment(conn, question_no, episode_id, score):
+    conn.execute("""insert into mix.judgments (question_no, episode_id, score) values (%s, %s, %s)
+                    on conflict (question_no, episode_id) do nothing""", (question_no, episode_id, score))
 
 
-def change_judgment(conn, question, episode_id, new_score):
+def change_judgment(conn, question_no, episode_id, new_score):
     """이미 있는 판정을 바꾼다. 바뀌면 mix.judgment_history 에 이전·새 점수를 남기고 True."""
     with conn.transaction():
-        row = conn.execute("select score from mix.judgments where question = %s and episode_id = %s for update",
-                           (question, episode_id)).fetchone()
+        row = conn.execute("select score from mix.judgments where question_no = %s and episode_id = %s for update",
+                           (question_no, episode_id)).fetchone()
         if row is None:
-            raise ValueError(f"판정이 없음: {question!r}, {episode_id}")
+            raise ValueError(f"판정이 없음: {question_no}번, {episode_id}")
         if row[0] == new_score:
             return False
-        conn.execute("update mix.judgments set score = %s, judged_at = now() where question = %s and episode_id = %s",
-                     (new_score, question, episode_id))
-        conn.execute("insert into mix.judgment_history (question, episode_id, old_score, new_score) "
-                     "values (%s, %s, %s, %s)", (question, episode_id, row[0], new_score))
+        conn.execute("update mix.judgments set score = %s, judged_at = now() "
+                     "where question_no = %s and episode_id = %s", (new_score, question_no, episode_id))
+        conn.execute("insert into mix.judgment_history (question_no, episode_id, old_score, new_score) "
+                     "values (%s, %s, %s, %s)", (question_no, episode_id, row[0], new_score))
         return True
 
 
-def _show_item(out, i, n, question, card, criteria, current=None):
+def _show_item(out, i, n, q, card, criteria, current=None):
     show, title, desc = card
     out("")
-    out(f"[{i}/{n}] 질문: {question}")
+    out(f"[{i}/{n}] 질문 {q.label}")
     for line in criteria.splitlines():
         out(f"  | {line}")
     out(f"  채널: {show}")
@@ -157,43 +189,45 @@ def _ask(ask, out, prompt, allowed):
 
 def judge_loop(conn, ask=input, out=print, rubric=None):
     """하나씩 기준과 함께 보여 주고 0/1/2 를 받아 바로 저장한다(autocommit). 저장한 수를 돌려준다.
-    RUBRIC.md 에 기준이 없는 질문은 묻지 않는다(기준부터 적는다)."""
+    RUBRIC.md 에 기준이 없는 번호와 번호 없는 자유 질문은 묻지 않는다(기준부터 적는다)."""
     rubric = rubric or load_rubric()
+    free = conn.execute("select count(distinct run_id) from mix.eval_runs where question_no is null").fetchone()[0]
+    if free:
+        out(f"기준 없는 자유 질문 검색 {free}개는 판정하지 않음 (RUBRIC.md 에 기준부터 적을 것)")
     todo = pending_judgments(conn)
-    no_rubric = sorted({q for q, _ in todo if rubric.criteria(q) is None})
-    for q in no_rubric:
-        out(f"기준 없음 — RUBRIC.md 에 먼저 적을 것, 건너뜀: {q}")
-    todo = [(q, e) for q, e in todo if q not in no_rubric]
+    for no in sorted({no for no, _ in todo if rubric.find(no) is None}):
+        out(f"기준 없음 — RUBRIC.md 에 {no}번이 없어 건너뜀")
+    todo = [(no, e) for no, e in todo if rubric.find(no) is not None]
     if not todo:
         out("판정할 것이 없습니다.")
         return 0
     out(f"판정할 것 {len(todo)}개. 0/1/2 = 점수(기준 참고), s = 건너뛰기, q = 그만")
     saved = 0
-    for i, (question, eid) in enumerate(todo, 1):
+    for i, (no, eid) in enumerate(todo, 1):
         card = episode_card(conn, eid)
         if card is None:  # 동기화로 서버에서 사라진 에피소드
             out(f"[{i}/{len(todo)}] episode {eid} 가 지금 DB에 없어 건너뜀")
             continue
-        _show_item(out, i, len(todo), question, card, rubric.criteria(question))
+        _show_item(out, i, len(todo), rubric.get(no), card, rubric.criteria(no))
         ans = _ask(ask, out, "  점수 (0/1/2, s, q)> ", ("0", "1", "2", "s", "q"))
         if ans == "q":
             break
         if ans != "s":
-            save_judgment(conn, question, eid, int(ans))
+            save_judgment(conn, no, eid, int(ans))
             saved += 1
     out(f"이번에 저장 {saved}개, 남은 것 {len(pending_judgments(conn))}개")
     return saved
 
 
 def redo_loop(conn, number, ask=input, out=print, rubric=None):
-    """RUBRIC.md 의 number 번 질문에서 이미 판정한 것을 지금 점수와 함께 보여 주고 다시 매긴다.
+    """number 번 질문에서 이미 판정한 것을 지금 점수와 함께 보여 주고 다시 매긴다.
     Enter = 그대로, 0/1/2 = 바꿈(바뀌면 history 에 남음), q = 그만. 바꾼 수를 돌려준다."""
     rubric = rubric or load_rubric()
-    question = rubric.question(number)
-    items = conn.execute("select episode_id, score from mix.judgments where question = %s "
-                         "order by judged_at, episode_id", (question,)).fetchall()
+    q = rubric.get(number)
+    items = conn.execute("select episode_id, score from mix.judgments where question_no = %s "
+                         "order by judged_at, episode_id", (number,)).fetchall()
     if not items:
-        out(f"{number}번 질문에 판정한 것이 없습니다: {question}")
+        out(f"{number}번 질문에 판정한 것이 없습니다: {q.ko}")
         return 0
     out(f"{number}번 질문 다시 매기기 {len(items)}개. Enter = 그대로, 0/1/2 = 바꿈, q = 그만")
     changed = 0
@@ -202,11 +236,11 @@ def redo_loop(conn, number, ask=input, out=print, rubric=None):
         if card is None:
             out(f"[{i}/{len(items)}] episode {eid} 가 지금 DB에 없어 건너뜀")
             continue
-        _show_item(out, i, len(items), question, card, rubric.criteria(question), current=score)
+        _show_item(out, i, len(items), q, card, rubric.criteria(number), current=score)
         ans = _ask(ask, out, "  새 점수 (Enter=그대로, 0/1/2, q)> ", ("", "0", "1", "2", "q"))
         if ans == "q":
             break
-        if ans and change_judgment(conn, question, eid, int(ans)):
+        if ans and change_judgment(conn, number, eid, int(ans)):
             changed += 1
             out(f"  {score} → {ans}")
     out(f"바꾼 것 {changed}개")
@@ -226,15 +260,30 @@ def verdict(scores):
 
 
 def report_rows(conn, top=TOP_FOR_REPORT):
-    """실행(run_id)마다: 시각, 모델, 질문 방식, 질문, 상위 점수 목록(None = 미판정), 판정, 미판정 수."""
+    """실행(run_id)마다: 시각, 모델, 질문 번호, 방식, 문장, 상위 점수 목록(None = 미판정), 판정, 미판정 수."""
     rows = conn.execute(
-        """select r.run_id, min(r.ran_at), r.model, r.query_mode, r.question,
+        """select r.run_id, min(r.ran_at), r.model, r.question_no, r.query_mode, r.question,
                   array_agg(j.score order by r.rank)
            from mix.eval_runs r
-           left join mix.judgments j on j.question = r.question and j.episode_id = r.episode_id
+           left join mix.judgments j on j.question_no = r.question_no and j.episode_id = r.episode_id
            where r.rank <= %s
-           group by r.run_id, r.model, r.query_mode, r.question
+           group by r.run_id, r.model, r.question_no, r.query_mode, r.question
            order by min(r.ran_at), r.run_id""", (top,)).fetchall()
-    return [{"run_id": run_id, "ran_at": ran_at, "model": model, "mode": mode, "question": q,
-             "scores": scores, "verdict": verdict(scores), "unjudged": sum(x is None for x in scores)}
-            for run_id, ran_at, model, mode, q, scores in rows]
+    return [{"run_id": run_id, "ran_at": ran_at, "model": model, "question_no": no, "mode": mode,
+             "question": q, "scores": scores, "verdict": verdict(scores),
+             "unjudged": sum(x is None for x in scores)}
+            for run_id, ran_at, model, no, mode, q, scores in rows]
+
+
+def compare_table(rows):
+    """(모델, 방식)별·질문 번호별로 가장 최근 실행의 점수·판정·0점 수·2점 수.
+    돌려주는 값: {(model, mode): {question_no: {...}}}. 번호 없는 자유 질문은 뺀다."""
+    table = {}
+    for r in rows:  # report_rows 는 시각순이라 나중 실행이 덮어쓴다
+        if r["question_no"] is None:
+            continue
+        s = r["scores"]
+        table.setdefault((r["model"], r["mode"]), {})[r["question_no"]] = {
+            "scores": s, "verdict": r["verdict"], "unjudged": r["unjudged"],
+            "zeros": sum(x == 0 for x in s), "twos": sum(x == 2 for x in s), "run_id": r["run_id"]}
+    return table

@@ -136,11 +136,11 @@ class EmbedDbTests(unittest.TestCase):
         for spec in MODELS.values():
             self.embed(spec)
         with self.conn.transaction():
-            self.conn.execute("insert into mix.judgments (question, episode_id, score) values "
-                              "('불안할 때', %s, 2), ('불안할 때', %s, 0), ('운동 습관', %s, 1)",
+            self.conn.execute("insert into mix.judgments (question_no, episode_id, score) values "
+                              "(1, %s, 2), (1, %s, 0), (2, %s, 1)",
                               (self.ids[0], self.ids[1], self.ids[2]))
-            self.conn.execute("insert into mix.eval_runs (run_id, snapshot_id, model, query_mode, question, rank, "
-                              "episode_id, similarity) values (gen_random_uuid(), %s, %s, 'ko', '불안할 때', 1, %s, 0.5)",
+            self.conn.execute("insert into mix.eval_runs (run_id, snapshot_id, model, question_no, query_mode, question, "
+                              "rank, episode_id, similarity) values (gen_random_uuid(), %s, %s, 1, 'ko', '불안할 때', 1, %s, 0.5)",
                               (self.snap, MODELS["e5-small"].hf_name, self.ids[0]))
         tables = [spec.table for spec in MODELS.values()] + ["judgments", "eval_runs"]
         before = {t: self.table_digest(t) for t in tables}
@@ -160,11 +160,11 @@ class EmbedDbTests(unittest.TestCase):
     def test_judgments_rules(self):
         import psycopg
         with self.assertRaises(psycopg.errors.CheckViolation):
-            self.conn.execute("insert into mix.judgments (question, episode_id, score) values ('q', 1, 3)")
+            self.conn.execute("insert into mix.judgments (question_no, episode_id, score) values (1, 1, 3)")
         self.conn.rollback()
-        self.conn.execute("insert into mix.judgments (question, episode_id, score) values ('q', 1, 1)")
+        self.conn.execute("insert into mix.judgments (question_no, episode_id, score) values (1, 1, 1)")
         with self.assertRaises(psycopg.errors.UniqueViolation):  # 한 번 매긴 건 한 줄
-            self.conn.execute("insert into mix.judgments (question, episode_id, score) values ('q', 1, 2)")
+            self.conn.execute("insert into mix.judgments (question_no, episode_id, score) values (1, 1, 2)")
         self.conn.rollback()
 
     def test_reader_select_only(self):
@@ -178,11 +178,11 @@ class EmbedDbTests(unittest.TestCase):
                 self.assertTrue(n.isdigit())
         # podcast_reader 는 기본이 읽기 전용 트랜잭션이다. 그걸 풀어도 권한(SELECT만)에서 막혀야 한다
         with self.assertRaisesRegex(RuntimeError, "read-only transaction"):
-            docker_psql("insert into mix.judgments (question, episode_id, score) values ('q', 1, 1)",
+            docker_psql("insert into mix.judgments (question_no, episode_id, score) values (1, 1, 1)",
                         TEST_DB, user="podcast_reader")
         with self.assertRaisesRegex(RuntimeError, "permission denied for table judgments"):
             docker_psql("start transaction read write;"
-                        "insert into mix.judgments (question, episode_id, score) values ('q', 1, 1); commit;",
+                        "insert into mix.judgments (question_no, episode_id, score) values (1, 1, 1); commit;",
                         TEST_DB, user="podcast_reader")
 
 
