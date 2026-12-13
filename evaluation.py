@@ -137,20 +137,38 @@ def latest_filtered_runs(conn, model):
     return [r[0] for r in conn.execute(LATEST_FILTERED_RUNS_SQL, {"model": model, "cur": textfilter.VERSION})]
 
 
-def pending_judgments(conn, latest_model=None):
+JINWOO, CLAUDE = "jinwoo", "claude"
+
+# 실행 줄 r 에 붙는 '쓰는 판정': 먼저 쓸 판정자(기본 진우)의 판정이 있으면 그것, 없으면 다른 판정자 것.
+# %(first)s 자리에 판정자 이름이 들어간다
+EFFECTIVE_JUDGMENT_JOIN = """
+left join lateral (select jj.score, jj.judge from mix.judgments jj
+                   where jj.question_no = r.question_no and jj.episode_id = r.episode_id
+                   order by (jj.judge = %(first)s) desc limit 1) j on true
+"""
+
+
+def pending_judgments(conn, latest_model=None, judge=None, model=None, plain_or_current=False):
     """eval_runs 에 나왔지만 판정이 없는 (질문 번호, episode_id). 처음 나온 순서대로, 겹치면 한 번만.
     ko 로 나왔든 en 으로 나왔든 같은 번호·에피소드는 하나로 친다.
     옛 판 거르기(filter_version < 지금 판) 실행은 뺀다.
-    latest_model 을 주면 그 모델의 최근 거르기 실행(질문×방식마다 하나)에 나온 것만."""
+    latest_model 을 주면 그 모델의 최근 거르기 실행(질문×방식마다 하나)에 나온 것만.
+    judge 를 주면 그 판정자의 판정이 없는 것, 안 주면 누구의 판정도 없는 것.
+    model 을 주면 그 모델 실행만, plain_or_current 면 거르기 없음·지금 판 거르기 실행만."""
     return conn.execute(
         f"""select r.question_no, r.episode_id from mix.eval_runs r
            where r.question_no is not null
              and (r.filter_version is null or r.filter_version >= %(cur)s)
-             and (%(model)s::text is null or r.run_id in ({LATEST_FILTERED_RUNS_SQL}))
+             and (%(latest)s::text is null or r.run_id in ({LATEST_FILTERED_RUNS_SQL.replace('%(model)s', '%(latest)s')}))
+             and (%(model)s::text is null or r.model = %(model)s)
+             and (not %(poc)s or (r.filter_version is null and not r.filtered) or r.filter_version = %(cur)s)
              and not exists (select 1 from mix.judgments j
-                             where j.question_no = r.question_no and j.episode_id = r.episode_id)
+                             where j.question_no = r.question_no and j.episode_id = r.episode_id
+                               and (%(judge)s::text is null or j.judge = %(judge)s))
            group by r.question_no, r.episode_id
-           order by min(r.id)""", {"cur": textfilter.VERSION, "model": latest_model}).fetchall()
+           order by min(r.id)""",
+        {"cur": textfilter.VERSION, "latest": latest_model, "judge": judge, "model": model,
+         "poc": plain_or_current}).fetchall()
 
 
 def episode_card(conn, episode_id, chars=400):
@@ -165,24 +183,27 @@ def episode_card(conn, episode_id, chars=400):
     return show, title, desc[:chars] + ("…" if len(desc) > chars else "")
 
 
-def save_judgment(conn, question_no, episode_id, score):
-    conn.execute("""insert into mix.judgments (question_no, episode_id, score) values (%s, %s, %s)
-                    on conflict (question_no, episode_id) do nothing""", (question_no, episode_id, score))
+def save_judgment(conn, question_no, episode_id, score, judge=JINWOO, note=None):
+    """판정을 새로 넣는다. 같은 판정자의 판정이 이미 있으면 그대로 둔다(덮어쓰지 않음)."""
+    conn.execute("""insert into mix.judgments (question_no, episode_id, judge, score, note) values (%s, %s, %s, %s, %s)
+                    on conflict (question_no, episode_id, judge) do nothing""",
+                 (question_no, episode_id, judge, score, note))
 
 
-def change_judgment(conn, question_no, episode_id, new_score):
-    """이미 있는 판정을 바꾼다. 바뀌면 mix.judgment_history 에 이전·새 점수를 남기고 True."""
+def change_judgment(conn, question_no, episode_id, new_score, judge=JINWOO):
+    """그 판정자의 판정을 바꾼다. 바뀌면 mix.judgment_history 에 이전·새 점수를 남기고 True."""
     with conn.transaction():
-        row = conn.execute("select score from mix.judgments where question_no = %s and episode_id = %s for update",
-                           (question_no, episode_id)).fetchone()
+        row = conn.execute("select score from mix.judgments where question_no = %s and episode_id = %s "
+                           "and judge = %s for update", (question_no, episode_id, judge)).fetchone()
         if row is None:
-            raise ValueError(f"판정이 없음: {question_no}번, {episode_id}")
+            raise ValueError(f"판정이 없음: {question_no}번, {episode_id}, {judge}")
         if row[0] == new_score:
             return False
         conn.execute("update mix.judgments set score = %s, judged_at = now() "
-                     "where question_no = %s and episode_id = %s", (new_score, question_no, episode_id))
-        conn.execute("insert into mix.judgment_history (question_no, episode_id, old_score, new_score) "
-                     "values (%s, %s, %s, %s)", (question_no, episode_id, row[0], new_score))
+                     "where question_no = %s and episode_id = %s and judge = %s",
+                     (new_score, question_no, episode_id, judge))
+        conn.execute("insert into mix.judgment_history (question_no, episode_id, judge, old_score, new_score) "
+                     "values (%s, %s, %s, %s, %s)", (question_no, episode_id, judge, row[0], new_score))
         return True
 
 
@@ -251,7 +272,7 @@ def redo_loop(conn, number, ask=input, out=print, rubric=None):
     Enter = 그대로, 0/1/2 = 바꿈(바뀌면 history 에 남음), q = 그만. 바꾼 수를 돌려준다."""
     rubric = rubric or load_rubric()
     q = rubric.get(number)
-    items = conn.execute("select episode_id, score from mix.judgments where question_no = %s "
+    items = conn.execute("select episode_id, score from mix.judgments where question_no = %s and judge = 'jinwoo' "
                          "order by judged_at, episode_id", (number,)).fetchall()
     if not items:
         out(f"{number}번 질문에 판정한 것이 없습니다: {q.ko}")
@@ -286,20 +307,24 @@ def verdict(scores):
     return PASS if 2 in judged else FAIL
 
 
-def report_rows(conn, top=TOP_FOR_REPORT):
-    """실행(run_id)마다: 시각, 모델, 질문 번호, 방식, 거르기, 문장, 상위 점수 목록(None = 미판정), 판정, 미판정 수."""
+def report_rows(conn, top=TOP_FOR_REPORT, first=JINWOO):
+    """실행(run_id)마다: 시각, 모델, 질문 번호, 방식, 거르기, 문장, 상위 점수 목록(None = 미판정),
+    점수마다 판정자(judges: 'jinwoo'/'claude'/None), 판정, 미판정 수, claude 로 채운 수.
+    점수는 first 판정자(기본 진우) 판정이 있으면 그것, 없으면 다른 판정자 것."""
     rows = conn.execute(
-        """select r.run_id, min(r.ran_at), r.model, r.question_no, r.query_mode, bool_or(r.filtered),
-                  max(r.filter_version), r.question, array_agg(j.score order by r.rank)
+        f"""select r.run_id, min(r.ran_at), r.model, r.question_no, r.query_mode, bool_or(r.filtered),
+                  max(r.filter_version), r.question, array_agg(j.score order by r.rank),
+                  array_agg(j.judge order by r.rank)
            from mix.eval_runs r
-           left join mix.judgments j on j.question_no = r.question_no and j.episode_id = r.episode_id
-           where r.rank <= %s
+           {EFFECTIVE_JUDGMENT_JOIN}
+           where r.rank <= %(top)s
            group by r.run_id, r.model, r.question_no, r.query_mode, r.question
-           order by min(r.ran_at), r.run_id""", (top,)).fetchall()
+           order by min(r.ran_at), r.run_id""", {"top": top, "first": first}).fetchall()
     return [{"run_id": run_id, "ran_at": ran_at, "model": model, "question_no": no, "mode": mode,
-             "filtered": filtered, "filter_version": fv, "question": q, "scores": scores,
-             "verdict": verdict(scores), "unjudged": sum(x is None for x in scores)}
-            for run_id, ran_at, model, no, mode, filtered, fv, q, scores in rows]
+             "filtered": filtered, "filter_version": fv, "question": q, "scores": scores, "judges": judges,
+             "verdict": verdict(scores), "unjudged": sum(x is None for x in scores),
+             "by_claude": sum(x == CLAUDE for x in judges)}
+            for run_id, ran_at, model, no, mode, filtered, fv, q, scores, judges in rows]
 
 
 def compare_table(rows):
@@ -312,8 +337,9 @@ def compare_table(rows):
             continue
         s = r["scores"]
         table.setdefault((r["model"], r["mode"], r["filter_version"]), {})[r["question_no"]] = {
-            "scores": s, "verdict": r["verdict"], "unjudged": r["unjudged"],
-            "zeros": sum(x == 0 for x in s), "twos": sum(x == 2 for x in s), "run_id": r["run_id"]}
+            "scores": s, "judges": r["judges"], "verdict": r["verdict"], "unjudged": r["unjudged"],
+            "by_claude": r["by_claude"], "zeros": sum(x == 0 for x in s), "twos": sum(x == 2 for x in s),
+            "run_id": r["run_id"]}
     return table
 
 
@@ -336,12 +362,13 @@ def dropped_by_filter(conn, model, top=TOP_FOR_REPORT):
         kept = {r[0] for r in conn.execute("select episode_id from mix.eval_runs where run_id = %s and rank <= %s",
                                            (filtered[key], top))}
         for rank, eid, show, title, score in conn.execute(
-                """select r.rank, r.episode_id, coalesce(s.title, '(채널 없음)'), e.title, j.score
+                f"""select r.rank, r.episode_id, coalesce(s.title, '(채널 없음)'), e.title, j.score
                    from mix.eval_runs r
                    left join public.episodes e on e.episode_id = r.episode_id
                    left join public.shows s on s.trackid = e.show_trackid
-                   left join mix.judgments j on j.question_no = r.question_no and j.episode_id = r.episode_id
-                   where r.run_id = %s and r.rank <= %s order by r.rank""", (plain[key], top)):
+                   {EFFECTIVE_JUDGMENT_JOIN}
+                   where r.run_id = %(run)s and r.rank <= %(top)s order by r.rank""",
+                {"run": plain[key], "top": top, "first": JINWOO}):
             if eid in kept:
                 continue
             if reasons is None:

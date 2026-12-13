@@ -46,18 +46,22 @@ create table if not exists mix.{spec.table} (
 SCHEMA_SQL = SNAPSHOTS_DDL + """
 create extension if not exists vector with schema mix;
 """ + "".join(_vector_table_ddl(s) for s in MODELS.values()) + """
--- 판정 단위는 (질문 번호, 에피소드). 번호는 RUBRIC.md 의 ①②③. 한국어로 찾든 영어로 찾든 같은 판정을 쓴다
+-- 판정 단위는 (질문 번호, 에피소드, 판정자). 번호는 RUBRIC.md 의 ①②③. 한국어로 찾든 영어로 찾든 같은 판정을 쓴다.
+-- 판정자: jinwoo(사람) / claude(Claude Code 가 직접 읽고 매김). 보고에서는 진우 판정이 먼저다
 create table if not exists mix.judgments (
     question_no smallint not null check (question_no >= 1),
     episode_id  bigint not null,
+    judge       text not null default 'jinwoo' check (judge in ('jinwoo', 'claude')),
     score       smallint not null check (score in (0, 1, 2)),
+    note        text,                     -- 판정 이유 한 줄 (claude 는 늘 적는다)
     judged_at   timestamptz not null default now(),
-    primary key (question_no, episode_id)
+    primary key (question_no, episode_id, judge)
 );
 create table if not exists mix.judgment_history (
     id          bigserial primary key,
     question_no smallint not null check (question_no >= 1),
     episode_id  bigint not null,
+    judge       text not null default 'jinwoo',
     old_score   smallint not null check (old_score in (0, 1, 2)),
     new_score   smallint not null check (new_score in (0, 1, 2)),
     changed_at  timestamptz not null default now()
@@ -93,10 +97,39 @@ def is_old_judgment_schema(conn):
                              and column_name = 'question')""").fetchone()[0]
 
 
+def _has_column(conn, table, column):
+    return conn.execute("""select exists (select 1 from information_schema.columns
+                           where table_schema = 'mix' and table_name = %s and column_name = %s)""",
+                        (table, column)).fetchone()[0]
+
+
+def _add_judge_column(conn):
+    """판정자 칸이 없던 judgments 에 judge(기존 줄은 전부 jinwoo)와 note 를 붙이고 기본 키를 바꾼다.
+    점수는 건드리지 않는다. 앞뒤로 (번호, 에피소드, 점수) 전체를 비교해 다르면 되돌린다."""
+    digest = "select md5(coalesce(string_agg(format('%s/%s/%s', question_no, episode_id, score), ',' " \
+             "order by question_no, episode_id), '')), count(*) from mix.judgments"
+    before = conn.execute(digest).fetchone()
+    pk = conn.execute("select conname from pg_constraint where conrelid = 'mix.judgments'::regclass "
+                      "and contype = 'p'").fetchone()[0]
+    conn.execute(f"""
+        alter table mix.judgments add column judge text not null default 'jinwoo'
+            check (judge in ('jinwoo', 'claude'));
+        alter table mix.judgments add column note text;
+        alter table mix.judgments drop constraint {pk};
+        alter table mix.judgments add primary key (question_no, episode_id, judge);
+        alter table mix.judgment_history add column if not exists judge text not null default 'jinwoo';
+    """)
+    if conn.execute(digest).fetchone() != before:
+        raise RuntimeError("판정자 칸을 붙이다 점수가 달라짐 — 되돌림")
+
+
 def ensure_schema(conn):
     if is_old_judgment_schema(conn):
         raise RuntimeError("mix.judgments 가 옛 구조(질문 문장 단위). migrate_question_no.py 를 먼저 돌릴 것")
     with conn.transaction():
+        if conn.execute("select to_regclass('mix.judgments')").fetchone()[0] and \
+                not _has_column(conn, "judgments", "judge"):
+            _add_judge_column(conn)
         conn.execute(SCHEMA_SQL)
 
 

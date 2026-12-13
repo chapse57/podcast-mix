@@ -81,6 +81,9 @@ def migrate(conn, rubric, log=print):
             alter table mix.judgment_history add check (question_no >= 1);
         """)
 
+        # 지금 보고 코드(report_rows)가 쓰는 판정자 칸도 붙인다(기존 판정은 전부 진우)
+        mixdb._add_judge_column(conn)
+
         # ---- 옮긴 뒤 비교 ----
         after_j = dict(((n, e), s) for n, e, s in
                        conn.execute("select question_no, episode_id, score from mix.judgments"))

@@ -1,24 +1,32 @@
 """검색 실행과 판정을 보여 준다.
 
-1) 비교 표: 실제로 실행한 (모델, 방식 ko/en, 거르기) 조합마다 칸 하나. 질문마다 가장 최근 실행의
-   상위 5개 점수, 판정, 0점 수, 2점 수
-2) 실행별 목록: 상위 5개 점수, 판정, 미판정 수
-3) e5 에서 같은 질문·방식일 때 거르기 없는 상위 5에는 있었는데 지금 판 거르기 상위 5에는 없는 에피소드
+기본: 요약 표 하나. 실제로 실행한 (모델, 방식 ko/en, 거르기 판) 조합마다 칸 하나, 질문마다 가장 최근 실행의
+     상위 5개 점수·판정·0점 수·2점 수. 옛 판 거르기(v1) 칸은 숨긴다.
+--all: 옛 판 칸까지, 그리고 실행별 목록, e5 거르기로 상위 5에서 빠진 에피소드 표.
+점수는 진우 판정이 먼저고, 진우 판정이 없는 자리는 claude 판정으로 채우고 * 를 붙인다.
+--judge claude 면 claude 판정을 먼저 쓴다(모델끼리 같은 판정자로 비교할 때).
 합격 = 0점 없음 그리고 2점 하나 이상. 미판정이 남았고 0점이 없으면 '미정'.
 
-사용: .venv\\Scripts\\python report.py
+사용: .venv\\Scripts\\python report.py [--all] [--judge claude]
 """
 
+import argparse
 import sys
 
 import mixdb
 import textfilter
 from embedding import MODELS
-from evaluation import CIRCLED, PASS, compare_table, dropped_by_filter, report_rows
+from evaluation import CIRCLED, CLAUDE, JINWOO, PASS, compare_table, dropped_by_filter, report_rows
 
 
-def fmt_scores(scores):
-    return " ".join("?" if x is None else str(x) for x in scores)
+def cell(text):
+    """표 칸 안의 | 가 칸을 나누지 않게."""
+    return str(text).replace("|", "\\|")
+
+
+def fmt_scores(scores, judges=None):
+    judges = judges or [None] * len(scores)
+    return " ".join("?" if s is None else f"{s}*" if j == CLAUDE else str(s) for s, j in zip(scores, judges))
 
 
 def short(model):
@@ -28,6 +36,42 @@ def short(model):
 def col_name(col):
     model, mode, filter_version = col
     return f"{short(model)} {mode}" + (f" 거름v{filter_version}" if filter_version else "")
+
+
+def print_summary(table, show_old=False):
+    cols = [c for c in table if show_old or c[2] is None or c[2] >= textfilter.VERSION]
+    cols.sort(key=lambda c: (c[0], c[2] or 0, c[1] != "ko"))  # 모델 → 거르기 판 → ko 먼저
+    nos = sorted({no for c in cols for no in table[c]})
+    print("## 요약 (모델·방식·거르기 조합마다, 질문마다 최근 실행. * = claude 판정)")
+    print("| 질문 | " + " | ".join(col_name(c) for c in cols) + " |")
+    print("|---|" + "---|" * len(cols))
+    for no in nos:
+        cells = []
+        for c in cols:
+            x = table[c].get(no)
+            cells.append("—" if x is None else
+                         f"{fmt_scores(x['scores'], x['judges'])} · {x['verdict']} · 0점 {x['zeros']} · 2점 {x['twos']}")
+        print(f"| {CIRCLED[no - 1]} | " + " | ".join(cells) + " |")
+    totals = []
+    for c in cols:
+        xs = table[c].values()
+        totals.append(f"합격 {sum(x['verdict'] == PASS for x in xs)}/{len(xs)} · 0점 {sum(x['zeros'] for x in xs)} "
+                      f"· 2점 {sum(x['twos'] for x in xs)} · 미판정 {sum(x['unjudged'] for x in xs)} "
+                      f"· claude {sum(x['by_claude'] for x in xs)}")
+    print("| 합계 | " + " | ".join(totals) + " |")
+
+
+def print_runs(rows):
+    print()
+    print("## 실행별")
+    print("| 시각 | 모델 | 질문 | 방식 | 거르기 | 문장 | 상위 5개 점수 | 판정 | 미판정 |")
+    print("|---|---|---|---|---|---|---|---|---|")
+    for r in rows:
+        no = CIRCLED[r["question_no"] - 1] if r["question_no"] else "자유"
+        fv = f"v{r['filter_version']}" if r["filter_version"] else ("거름" if r["filtered"] else "")
+        print(f"| {r['ran_at'].astimezone():%m-%d %H:%M} | {short(r['model'])} | {no} | {r['mode']} "
+              f"| {fv} | {cell(r['question'])} | {fmt_scores(r['scores'], r['judges'])} "
+              f"| {r['verdict']} | {r['unjudged']} |")
 
 
 def print_dropped(conn, model):
@@ -43,53 +87,26 @@ def print_dropped(conn, model):
     for r in rows:
         score = "?" if r["score"] is None else r["score"]
         reason = {"short": "내용 짧음", "not_en": "영어 아님", None: "-"}[r["reason"]]
-        print(f"| {CIRCLED[r['question_no'] - 1]} | {r['mode']} | {r['rank']} | {r['show']} | {r['title']} "
-              f"| {score} | {reason} |")
+        print(f"| {CIRCLED[r['question_no'] - 1]} | {r['mode']} | {r['rank']} | {cell(r['show'])} "
+              f"| {cell(r['title'])} | {score} | {reason} |")
 
 
-def main():
+def main(argv=None):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--all", action="store_true", help="옛 판 칸, 실행별 목록, 거르기로 빠진 표까지")
+    ap.add_argument("--judge", choices=[JINWOO, CLAUDE], default=JINWOO,
+                    help="먼저 쓸 판정자 (claude: 모델끼리 같은 판정자로 비교할 때)")
+    args = ap.parse_args(argv)
     with mixdb.connect() as conn:
-        rows = report_rows(conn)
+        rows = report_rows(conn, first=args.judge)
         if not rows:
             print("검색 기록이 없습니다. search.py 부터")
             return 0
-        report_tables(conn, rows)
+        print_summary(compare_table(rows), show_old=args.all)
+        if args.all:
+            print_runs(rows)
+            print_dropped(conn, MODELS["e5-small"].hf_name)
     return 0
-
-
-def report_tables(conn, rows):
-    table = compare_table(rows)
-    cols = sorted(table, key=lambda c: (c[0], c[2] or 0, c[1] != "ko"))  # 모델 → 거르기 판 → ko 먼저
-    nos = sorted({no for c in cols for no in table[c]})
-    print("## 비교 (실행한 모델·방식·거르기 조합마다, 질문마다 최근 실행)")
-    print("| 질문 | " + " | ".join(col_name(c) for c in cols) + " |")
-    print("|---|" + "---|" * len(cols))
-    for no in nos:
-        cells = []
-        for c in cols:
-            x = table[c].get(no)
-            cells.append("—" if x is None else
-                         f"{fmt_scores(x['scores'])} · {x['verdict']} · 0점 {x['zeros']} · 2점 {x['twos']}")
-        print(f"| {CIRCLED[no - 1]} | " + " | ".join(cells) + " |")
-    totals = []
-    for c in cols:
-        xs = table[c].values()
-        totals.append(f"합격 {sum(x['verdict'] == PASS for x in xs)}/{len(xs)} · 0점 {sum(x['zeros'] for x in xs)} "
-                      f"· 2점 {sum(x['twos'] for x in xs)} · 미판정 {sum(x['unjudged'] for x in xs)}")
-    print("| 합계 | " + " | ".join(totals) + " |")
-
-    print()
-    print("## 실행별")
-    print("| 시각 | 모델 | 질문 | 방식 | 거르기 | 문장 | 상위 5개 점수 | 판정 | 미판정 |")
-    print("|---|---|---|---|---|---|---|---|---|")
-    for r in rows:
-        no = CIRCLED[r["question_no"] - 1] if r["question_no"] else "자유"
-        fv = f"v{r['filter_version']}" if r["filter_version"] else ("거름" if r["filtered"] else "")
-        print(f"| {r['ran_at'].astimezone():%m-%d %H:%M} | {short(r['model'])} | {no} | {r['mode']} "
-              f"| {fv} | {r['question']} | {fmt_scores(r['scores'])} "
-              f"| {r['verdict']} | {r['unjudged']} |")
-
-    print_dropped(conn, MODELS["e5-small"].hf_name)
 
 
 if __name__ == "__main__":
