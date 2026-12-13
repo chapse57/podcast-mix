@@ -57,16 +57,53 @@ class VerdictTests(unittest.TestCase):
 class TextFilterTests(unittest.TestCase):
     """실제 데이터에서 본 모양들로 거르기 규칙을 확인한다."""
 
-    def test_links_and_promo_only_is_short(self):
-        self.assertEqual(textfilter.filter_reason(
-            "#673 Celebrating Yourself Ahead Of Time : Life Coaching / Mindset",
-            "Get instant access to the Why You Aren’t Taking Action Video :\xa0 successbykayla.com"), "short")
-        self.assertEqual(textfilter.filter_reason(
-            "quick tips: how to become detached",
-            "📱 join our community: https://discord.gg/x Watch the full video on my YouTube: https://www.youtube.com/c "
-            "My Instagram: https://www.instagram.com/tamkaur/ ALL MY LINKS: https://stan.store/tamkaur"), "short")
+    # 실제 쇼노트 그대로
+    SELF_OBSESSED_MOTIVATION = (
+        "📱 join our community to chat with likeminded women: https://discord.gg/qbXANwERvQWatch the full video of "
+        "this episode on my YouTube: https://www.youtube.com/channel/UCBnHZUkOqg73h7gWiIu0ITAMy Instagram: "
+        "https://www.instagram.com/tamkaur/?hl=en ALL MY LINKS: https://stan.store/tamkaur")
+    TIME_MANAGEMENT = "Get instant access to the Why You Aren’t Taking Action Video :\xa0 successbykayla.com"
+    DATING_ANXIETY = (
+        "Dating can feel overwhelming and challenging for many people. Navigating dating anxiety and fears can be "
+        "easier when you have the right tools and awareness. Listen to today's show to learn the tools to date better "
+        "while managing your anxiety and fears.\xa0 In this episode with Alistair Wolfe we discuss relationship "
+        "advice\xa0topics that include: Recognizing our innate desire for connection while not losing yourself while "
+        "dating Early steps for dating success and important questions to ask yourself Setting realistic expectations "
+        "for what dating and relationships should look like What to do if you feel there is a lack of effort when "
+        "you're dating The importance of being honest with yourself during the different stages of dating And much "
+        "more! Sponsored ﻿BetterHelp\xa0is an online therapy platform that will assess your needs and match you "
+        "with your own licensed professional therapist. Start living a happier life today and get 10% off\xa0your first "
+        "month by visiting\xa0BetterHelp.com/IDO. Go to FieldsOfGreen.com and use promo code \"IDO\" to get\xa015% off "
+        "your first order and FREE rush shipping. If you love this episode (and our podcast!), would you mind giving "
+        "us a\xa0review in iTunes? Learn more about your ad choices. Visit megaphone.fm/adchoices")
+
+    def test_promo_only_shownotes_are_filtered(self):
+        self.assertEqual(textfilter.clean_content(self.SELF_OBSESSED_MOTIVATION), "")
+        self.assertEqual(textfilter.filter_reason("listen to this for motivation.", self.SELF_OBSESSED_MOTIVATION),
+                         "short")
+        self.assertEqual(textfilter.filter_reason("#673 Celebrating Yourself Ahead Of Time : Life Coaching / Mindset",
+                                                  self.TIME_MANAGEMENT), "short")
         self.assertEqual(textfilter.filter_reason("Anabel Alonso - Sin fundamento", ""), "short")
         self.assertEqual(textfilter.filter_reason("Title", None), "short")
+
+    def test_real_content_is_kept(self):
+        self.assertIsNone(textfilter.filter_reason("Dealing With Dating Anxiety", self.DATING_ANXIETY))
+        content = textfilter.clean_content(self.DATING_ANXIETY)
+        self.assertIn("Navigating dating anxiety and fears", content)
+        for promo in ("BetterHelp", "promo code", "iTunes", "ad choices", "http", "megaphone"):
+            self.assertNotIn(promo, content)                                    # 홍보 문장은 통째로 빠짐
+
+    def test_channel_boilerplate(self):
+        repeated = "Thanks for spending your morning with the whole crew here at the studio, see you next week!"
+        notes = [f"Short note {i}. {repeated}" for i in range(9)] + ["A different episode entirely about gardening."]
+        boiler = textfilter.channel_boilerplate(notes)
+        self.assertIn(textfilter.sentence_key(repeated), boiler)
+        self.assertEqual(textfilter.filter_reason("Ep 1", notes[0]), None)            # 채널을 모르면 통과
+        self.assertEqual(textfilter.filter_reason("Ep 1", notes[0], boiler), "short")  # 되풀이 문구를 빼면 짧음
+        self.assertEqual(len(textfilter.channel_boilerplate(notes[:2])), 0)           # 두 번은 되풀이로 안 봄
+        # Time Management 채널: 200개 모두 같은 한 줄 → 되풀이이자 링크 문장
+        tm = textfilter.channel_boilerplate([self.TIME_MANAGEMENT] * 200)
+        self.assertEqual(textfilter.filter_reason("#734 How To Build Your Belief", self.TIME_MANAGEMENT, tm), "short")
 
     def test_spanish_is_not_english(self):
         self.assertEqual(textfilter.filter_reason(
@@ -83,18 +120,25 @@ class TextFilterTests(unittest.TestCase):
             "The Jim Acosta Show’s Jim Acosta examines Trump’s Nobel Prize claims. Punchbowl News’ John Bresnahan "
             "details the chaos in Speaker Mike Johnson’s Congress. See omnystudio.com/listener for privacy information."))
 
-    def test_content_before_promo_is_kept(self):
-        desc = ("Chris\xa0Williamson\xa0is a podcaster, YouTuber, and host of the \"Modern Wisdom\" podcast. "
-                "See him live on his \"Mostly Wise\" tour. https://chriswillx.com/modernwisdom Perplexity: Download "
-                "the app at https://pplx.ai/rogan. Buy 1 Get 1 Free Trucker Hat with code ROGAN at https://ha.com")
+    def test_promo_words_only_in_promo_form(self):
+        # 본문에 나오는 join/YouTube/links 는 홍보가 아니다
+        self.assertIsNone(textfilter.filter_reason("Relationship Hacks",
+            "Join me this week as I give you several relationship hacks that you can begin using to eliminate drama "
+            "in your relationship. This week come discover how simple that process can be."))
+        self.assertIsNone(textfilter.filter_reason("Ep. 284: Feel-Good Productivity (w/ Ali Abdaal)",
+            "Cal talks with Ali Abdaal about his journey from doctor to YouTube sensation, and then dives deep into "
+            "his new book about productivity that feels good."))
+        desc = ("Joe sits down with Dustin Poirier, a mixed martial artist, entrepreneur, and philanthropist, to talk "
+                "about his last fight.www.ufc.com/athlete/dustin-poirier Perplexity: Download the app at "
+                "https://pplx.ai/rogan. Buy 1 Get 1 Free Trucker Hat with code ROGAN at https://ha.com")
         content = textfilter.clean_content(desc)
-        self.assertIn("is a podcaster, YouTuber, and host", content)          # 'YouTuber' 는 홍보가 아님
+        self.assertIn("Joe sits down with Dustin Poirier", content)    # 문장 끝에 붙은 링크는 떼어 냄
         self.assertNotIn("ROGAN", content)
-        self.assertNotIn("http", content)
-        self.assertIsNone(textfilter.filter_reason("#2418 - Chris Williamson", desc))
-        glued = ("Sometimes you just be slumping tbh and that's okay. How to move through a not so motivated period, "
-                 "feel less guilty about it, and get inspired again Follow us on Instagram @girlswithgoals")
-        self.assertIn("feel less guilty about it, and get inspired again", textfilter.clean_content(glued))
+        self.assertIsNone(textfilter.filter_reason("JRE MMA Show #176 with Dustin Poirier", desc))
+        # 홍보가 붙은 문장은 통째로 빠진다
+        glued = ("Sometimes you just be slumping tbh and that's okay. How to move through a not so motivated period "
+                 "and get inspired again Follow us on Instagram @girlswithgoals")
+        self.assertEqual(textfilter.clean_content(glued), "Sometimes you just be slumping tbh and that's okay.")
 
 
 class RubricTests(unittest.TestCase):
