@@ -78,6 +78,8 @@ create table if not exists mix.eval_runs (
     unique (run_id, rank)
 );
 alter table mix.eval_runs add column if not exists filtered boolean not null default false;
+-- 거르기 규칙 판(textfilter.VERSION). 거르기를 안 썼으면 null
+alter table mix.eval_runs add column if not exists filter_version smallint;
 grant usage on schema mix to {reader};
 grant select on all tables in schema mix to {reader};
 alter default privileges for role podcast in schema mix grant select on tables to {reader};

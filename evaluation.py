@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import mixdb
+import textfilter
 
 TOP_FOR_REPORT = 5
 PASS, FAIL, PENDING = "합격", "불합격", "미정"
@@ -93,7 +94,8 @@ def load_rubric(path=RUBRIC_PATH):
 def search_with_vector(conn, spec, qvec, question, top=5, mode="ko", question_no=None, exclude=None):
     """질문 벡터로 가까운 에피소드 top 개를 찾아 mix.eval_runs 에 남긴다. (run_id, 결과 줄들)을 돌려준다.
     question 은 실제 보낸 문장, question_no 는 RUBRIC.md 번호(없으면 판정하지 않는 자유 질문).
-    exclude 를 주면(검색 거르기) 그 episode_id 들을 빼고 찾고, eval_runs.filtered 를 true 로 남긴다."""
+    exclude 를 주면(검색 거르기) 그 episode_id 들을 빼고 찾고, eval_runs.filtered 를 true,
+    filter_version 을 지금 거르기 판(textfilter.VERSION)으로 남긴다."""
     vec = mixdb.vector_literal(qvec)
     rows = conn.execute(
         f"""select e.episode_id, coalesce(s.title, '(채널 없음)'), e.title,
@@ -110,25 +112,45 @@ def search_with_vector(conn, spec, qvec, question, top=5, mode="ko", question_no
     with conn.transaction(), conn.cursor() as cur:
         cur.executemany(
             """insert into mix.eval_runs (run_id, snapshot_id, model, question_no, query_mode, question, rank,
-                                          episode_id, similarity, filtered)
-               values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
-            [(run_id, snap, spec.hf_name, question_no, mode, question, rank, eid, sim, exclude is not None)
+                                          episode_id, similarity, filtered, filter_version)
+               values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+            [(run_id, snap, spec.hf_name, question_no, mode, question, rank, eid, sim, exclude is not None,
+              textfilter.VERSION if exclude is not None else None)
              for rank, (eid, _, _, sim) in enumerate(rows, 1)])
     return run_id, [(rank, *row) for rank, row in enumerate(rows, 1)]
 
 
 # ---------- 판정 ----------
 
-def pending_judgments(conn):
+LATEST_FILTERED_RUNS_SQL = """
+select distinct on (question_no, query_mode) run_id
+from (select run_id, question_no, query_mode, min(ran_at) as started
+      from mix.eval_runs
+      where model = %(model)s and filter_version = %(cur)s and question_no is not null
+      group by run_id, question_no, query_mode) x
+order by question_no, query_mode, started desc
+"""
+
+
+def latest_filtered_runs(conn, model):
+    """model 의 지금 판 거르기 검색 중 (질문 번호, 방식)마다 가장 최근 실행의 run_id 들."""
+    return [r[0] for r in conn.execute(LATEST_FILTERED_RUNS_SQL, {"model": model, "cur": textfilter.VERSION})]
+
+
+def pending_judgments(conn, latest_model=None):
     """eval_runs 에 나왔지만 판정이 없는 (질문 번호, episode_id). 처음 나온 순서대로, 겹치면 한 번만.
-    ko 로 나왔든 en 으로 나왔든 같은 번호·에피소드는 하나로 친다."""
+    ko 로 나왔든 en 으로 나왔든 같은 번호·에피소드는 하나로 친다.
+    옛 판 거르기(filter_version < 지금 판) 실행은 뺀다.
+    latest_model 을 주면 그 모델의 최근 거르기 실행(질문×방식마다 하나)에 나온 것만."""
     return conn.execute(
-        """select r.question_no, r.episode_id from mix.eval_runs r
+        f"""select r.question_no, r.episode_id from mix.eval_runs r
            where r.question_no is not null
+             and (r.filter_version is null or r.filter_version >= %(cur)s)
+             and (%(model)s::text is null or r.run_id in ({LATEST_FILTERED_RUNS_SQL}))
              and not exists (select 1 from mix.judgments j
                              where j.question_no = r.question_no and j.episode_id = r.episode_id)
            group by r.question_no, r.episode_id
-           order by min(r.id)""").fetchall()
+           order by min(r.id)""", {"cur": textfilter.VERSION, "model": latest_model}).fetchall()
 
 
 def episode_card(conn, episode_id, chars=400):
@@ -188,21 +210,25 @@ def _ask(ask, out, prompt, allowed):
         out(f"  {', '.join(a if a else 'Enter' for a in allowed)} 중 하나")
 
 
-def judge_loop(conn, ask=input, out=print, rubric=None):
+def judge_loop(conn, ask=input, out=print, rubric=None, latest_model=None):
     """하나씩 기준과 함께 보여 주고 0/1/2 를 받아 바로 저장한다(autocommit). 저장한 수를 돌려준다.
-    RUBRIC.md 에 기준이 없는 번호와 번호 없는 자유 질문은 묻지 않는다(기준부터 적는다)."""
+    RUBRIC.md 에 기준이 없는 번호와 번호 없는 자유 질문은 묻지 않는다(기준부터 적는다).
+    latest_model 을 주면 그 모델의 최근 거르기 실행에 나온 것만 묻는다."""
     rubric = rubric or load_rubric()
     free = conn.execute("select count(distinct run_id) from mix.eval_runs where question_no is null").fetchone()[0]
     if free:
         out(f"기준 없는 자유 질문 검색 {free}개는 판정하지 않음 (RUBRIC.md 에 기준부터 적을 것)")
-    todo = pending_judgments(conn)
+    todo = pending_judgments(conn, latest_model)
     for no in sorted({no for no, _ in todo if rubric.find(no) is None}):
         out(f"기준 없음 — RUBRIC.md 에 {no}번이 없어 건너뜀")
     todo = [(no, e) for no, e in todo if rubric.find(no) is not None]
     if not todo:
         out("판정할 것이 없습니다.")
         return 0
-    out(f"판정할 것 {len(todo)}개. 0/1/2 = 점수(기준 참고), s = 건너뛰기, q = 그만")
+    scope = f"{latest_model.split('/')[-1]} 최근 거르기 실행" if latest_model else "전체"
+    counts = {no: sum(1 for n, _ in todo if n == no) for no in sorted({n for n, _ in todo})}
+    out(f"판정할 것 ({scope}) {len(todo)}개: " + ", ".join(f"{CIRCLED[no - 1]} {n}개" for no, n in counts.items()))
+    out("0/1/2 = 점수(기준 참고), s = 건너뛰기, q = 그만")
     saved = 0
     for i, (no, eid) in enumerate(todo, 1):
         card = episode_card(conn, eid)
@@ -216,7 +242,7 @@ def judge_loop(conn, ask=input, out=print, rubric=None):
         if ans != "s":
             save_judgment(conn, no, eid, int(ans))
             saved += 1
-    out(f"이번에 저장 {saved}개, 남은 것 {len(pending_judgments(conn))}개")
+    out(f"이번에 저장 {saved}개, 남은 것 {len(pending_judgments(conn, latest_model))}개")
     return saved
 
 
@@ -263,29 +289,63 @@ def verdict(scores):
 def report_rows(conn, top=TOP_FOR_REPORT):
     """실행(run_id)마다: 시각, 모델, 질문 번호, 방식, 거르기, 문장, 상위 점수 목록(None = 미판정), 판정, 미판정 수."""
     rows = conn.execute(
-        """select r.run_id, min(r.ran_at), r.model, r.question_no, r.query_mode, bool_or(r.filtered), r.question,
-                  array_agg(j.score order by r.rank)
+        """select r.run_id, min(r.ran_at), r.model, r.question_no, r.query_mode, bool_or(r.filtered),
+                  max(r.filter_version), r.question, array_agg(j.score order by r.rank)
            from mix.eval_runs r
            left join mix.judgments j on j.question_no = r.question_no and j.episode_id = r.episode_id
            where r.rank <= %s
            group by r.run_id, r.model, r.question_no, r.query_mode, r.question
            order by min(r.ran_at), r.run_id""", (top,)).fetchall()
     return [{"run_id": run_id, "ran_at": ran_at, "model": model, "question_no": no, "mode": mode,
-             "filtered": filtered, "question": q, "scores": scores, "verdict": verdict(scores),
-             "unjudged": sum(x is None for x in scores)}
-            for run_id, ran_at, model, no, mode, filtered, q, scores in rows]
+             "filtered": filtered, "filter_version": fv, "question": q, "scores": scores,
+             "verdict": verdict(scores), "unjudged": sum(x is None for x in scores)}
+            for run_id, ran_at, model, no, mode, filtered, fv, q, scores in rows]
 
 
 def compare_table(rows):
-    """(모델, 방식, 거르기)별·질문 번호별로 가장 최근 실행의 점수·판정·0점 수·2점 수.
-    돌려주는 값: {(model, mode, filtered): {question_no: {...}}}. 실제로 실행한 조합만 생긴다.
-    번호 없는 자유 질문은 뺀다."""
+    """(모델, 방식, 거르기 판)별·질문 번호별로 가장 최근 실행의 점수·판정·0점 수·2점 수.
+    돌려주는 값: {(model, mode, filter_version): {question_no: {...}}}. filter_version 은 거르기 없으면 None.
+    실제로 실행한 조합만 생긴다. 번호 없는 자유 질문은 뺀다."""
     table = {}
     for r in rows:  # report_rows 는 시각순이라 나중 실행이 덮어쓴다
         if r["question_no"] is None:
             continue
         s = r["scores"]
-        table.setdefault((r["model"], r["mode"], r["filtered"]), {})[r["question_no"]] = {
+        table.setdefault((r["model"], r["mode"], r["filter_version"]), {})[r["question_no"]] = {
             "scores": s, "verdict": r["verdict"], "unjudged": r["unjudged"],
             "zeros": sum(x == 0 for x in s), "twos": sum(x == 2 for x in s), "run_id": r["run_id"]}
     return table
+
+
+def dropped_by_filter(conn, model, top=TOP_FOR_REPORT):
+    """model 에서 같은 질문·방식일 때, 거르기 없는 최근 실행 상위 top 에는 있었는데 지금 판 거르기 최근 실행
+    상위 top 에는 없는 에피소드. [{question_no, mode, rank, episode_id, show, title, score, reason}]"""
+    def latest(where, params):
+        return {(no, mode): run for run, no, mode in conn.execute(
+            f"""select distinct on (question_no, query_mode) run_id, question_no, query_mode
+                from (select run_id, question_no, query_mode, min(ran_at) as started from mix.eval_runs
+                      where model = %s and question_no is not null and {where}
+                      group by run_id, question_no, query_mode) x
+                order by question_no, query_mode, started desc""", (model, *params))}
+
+    plain = latest("filter_version is null and not filtered", ())
+    filtered = latest("filter_version = %s", (textfilter.VERSION,))
+    reasons = None
+    out = []
+    for key in sorted(set(plain) & set(filtered)):
+        kept = {r[0] for r in conn.execute("select episode_id from mix.eval_runs where run_id = %s and rank <= %s",
+                                           (filtered[key], top))}
+        for rank, eid, show, title, score in conn.execute(
+                """select r.rank, r.episode_id, coalesce(s.title, '(채널 없음)'), e.title, j.score
+                   from mix.eval_runs r
+                   left join public.episodes e on e.episode_id = r.episode_id
+                   left join public.shows s on s.trackid = e.show_trackid
+                   left join mix.judgments j on j.question_no = r.question_no and j.episode_id = r.episode_id
+                   where r.run_id = %s and r.rank <= %s order by r.rank""", (plain[key], top)):
+            if eid in kept:
+                continue
+            if reasons is None:
+                reasons = textfilter.excluded_episodes(conn)
+            out.append({"question_no": key[0], "mode": key[1], "rank": rank, "episode_id": eid, "show": show,
+                        "title": title, "score": score, "reason": reasons.get(eid)})
+    return out

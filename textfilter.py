@@ -18,6 +18,10 @@ RUBRIC.md 공통 기준과 맞춘다: 쇼노트가 링크·홍보뿐이거나 �
 import re
 from collections import Counter, defaultdict
 
+# 규칙을 바꾸면 올린다. eval_runs.filter_version 에 남아, 옛 규칙 검색은 채점 대상에서 빠진다
+# 1: 홍보 문구 뒤만 잘라 냄(b83b872)  2: 홍보·링크 문장 통째로, 채널 되풀이 문구 빼기(4b768c5)
+VERSION = 2
+
 MIN_CONTENT_CHARS = 80      # 이보다 짧으면 '무슨 내용인지 확인 불가'
 MIN_FOREIGN_WORDS = 2
 MAX_NON_LATIN_RATIO = 0.3

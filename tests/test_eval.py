@@ -372,8 +372,8 @@ class EvalDbTests(DbCase):
             ev.save_judgment(self.conn, 1, eid, 0)
 
         t = ev.compare_table(ev.report_rows(self.conn))
-        self.assertEqual(set(t), {(E5.hf_name, "ko", False), (E5.hf_name, "en", False)})  # 실행한 조합만
-        ko, en = t[(E5.hf_name, "ko", False)], t[(E5.hf_name, "en", False)]
+        self.assertEqual(set(t), {(E5.hf_name, "ko", None), (E5.hf_name, "en", None)})  # 실행한 조합만
+        ko, en = t[(E5.hf_name, "ko", None)], t[(E5.hf_name, "en", None)]
         self.assertEqual(set(ko), {1, 2})                              # 자유 질문은 없음
         self.assertEqual(ko[1]["run_id"], ko1)                         # 최근 실행
         self.assertEqual((ko[1]["scores"], ko[1]["verdict"], ko[1]["zeros"], ko[1]["twos"]),
@@ -402,8 +402,75 @@ class EvalDbTests(DbCase):
         self.assertTrue(self.q("select bool_and(filtered) from mix.eval_runs where run_id = %s", (same,)))
 
         t = ev.compare_table(ev.report_rows(self.conn))
-        self.assertEqual(set(t), {(E5.hf_name, "ko", False), (E5.hf_name, "ko", True)})  # 거르기는 따로 칸
-        self.assertEqual(t[(E5.hf_name, "ko", True)][1]["run_id"], same)
+        v = textfilter.VERSION
+        self.assertEqual(set(t), {(E5.hf_name, "ko", None), (E5.hf_name, "ko", v)})  # 거르기 판은 따로 칸
+        self.assertEqual(t[(E5.hf_name, "ko", v)][1]["run_id"], same)
+        self.assertEqual(self.q("select distinct filter_version from mix.eval_runs where run_id = %s", (run_id,)), v)
+        self.assertIsNone(self.q("select distinct filter_version from mix.eval_runs where run_id = %s", (plain,)))
+
+    def fsearch(self, no, lang="ko", exclude=(), version=None, vec_text=None):
+        """거르기 검색. version 을 주면 그 판으로 고쳐 적는다(옛 판 실행 흉내)."""
+        text = RUBRIC.get(no).text(lang)
+        run_id, _ = ev.search_with_vector(self.conn, E5, self.encode([vec_text or RUBRIC.get(no).ko])[0], text, 5,
+                                          lang, no, dict.fromkeys(exclude, "short"))
+        if version is not None:
+            self.conn.execute("update mix.eval_runs set filter_version = %s where run_id = %s", (version, run_id))
+        return run_id
+
+    def test_latest_filtered_scope(self):
+        free, _ = ev.search_with_vector(self.conn, E5, self.encode([Q1])[0], "번호 없는 자유 질문", 10, "ko", None)
+        ten = self.episodes(free)                                     # 순위만 보려고(자유 질문은 채점 안 함)
+        self.search(1)                                                # 거르기 없는 실행: 1~5위
+        v1 = self.fsearch(1, exclude=ten[:5], version=1)              # 옛 판: 6~10위
+        old_v2 = self.fsearch(1, exclude=ten[:2])                     # 지금 판, 예전 실행: 3~7위
+        new_v2 = self.fsearch(1)                                      # 지금 판, 최근 실행: 1~5위
+        q2_en = self.fsearch(2, "en", vec_text="둘째 질문")
+        self.assertEqual(self.episodes(v1), ten[5:])
+        self.assertEqual(self.episodes(new_v2), ten[:5])
+
+        latest = set(ev.latest_filtered_runs(self.conn, E5.hf_name))
+        self.assertEqual(latest, {new_v2, q2_en})                     # 질문×방식마다 최근 것 하나
+        scoped = ev.pending_judgments(self.conn, E5.hf_name)
+        self.assertEqual({(n, e) for n, e in scoped},
+                         {(1, e) for e in self.episodes(new_v2)} | {(2, e) for e in self.episodes(q2_en)})
+        everything = {e for n, e in ev.pending_judgments(self.conn) if n == 1}
+        self.assertTrue(set(ten[7:]).isdisjoint(everything))          # 옛 판에만 나온 8~10위는 안 물음
+        self.assertTrue(set(ten[:7]) <= everything)                   # 거르기 없는 실행·지금 판 실행은 물음
+        self.assertEqual(self.q("select count(distinct run_id) from mix.eval_runs where filter_version = 1"), 1)  # 기록은 남음
+
+        a = Scripted(["q"])
+        ev.judge_loop(self.conn, a.ask, a.out, latest_model=E5.hf_name)
+        n1 = len(self.episodes(new_v2))
+        n2 = len({e for e in self.episodes(q2_en)})
+        self.assertIn(f"판정할 것 (multilingual-e5-small 최근 거르기 실행) {n1 + n2}개: ① {n1}개, ② {n2}개",
+                      "\n".join(a.lines))                              # 질문별 개수를 먼저 보여 줌
+        ev.judge_loop(self.conn, *answers(["1"] * (n1 + n2)), latest_model=E5.hf_name)
+        self.assertEqual(ev.pending_judgments(self.conn, E5.hf_name), [])
+        self.assertTrue(ev.pending_judgments(self.conn))               # 범위 밖(6·7위 등)은 남아 있음
+
+    def test_dropped_by_filter(self):
+        plain, _ = self.search(1)
+        top = self.episodes(plain)
+        self.fsearch(1, exclude=[top[1]], version=1)                  # 옛 판은 비교에 안 씀
+        self.fsearch(1, exclude=[top[0], top[2]])                     # 지금 판: 1·3위가 빠짐
+        self.fsearch(2)                                               # ② 는 거르기 없는 실행이 없어 비교 안 함
+        ev.save_judgment(self.conn, 1, top[0], 0)
+        rows = ev.dropped_by_filter(self.conn, E5.hf_name)
+        self.assertEqual([(r["question_no"], r["mode"], r["rank"], r["episode_id"], r["score"]) for r in rows],
+                         [(1, "ko", 1, top[0], 0), (1, "ko", 3, top[2], None)])
+        self.assertTrue(all(r["show"] and r["title"] for r in rows))
+
+    def test_backfill_filter_version(self):
+        import migrate_filter_version as mfv
+        runs = [self.fsearch(1), self.fsearch(2), self.fsearch(3)]
+        plain, _ = self.search(1)
+        self.conn.execute("update mix.eval_runs set filter_version = null where filtered")
+        for run, t in zip(runs, ["2026-12-13 20:57+09", "2026-12-13 21:01+09", "2026-12-13 21:16+09"]):
+            self.conn.execute("update mix.eval_runs set ran_at = %s where run_id = %s", (t, run))
+        self.assertEqual(mfv.backfill(self.conn), {1: 2, 2: 1})
+        got = dict(self.conn.execute("select run_id, max(filter_version) from mix.eval_runs group by run_id"))
+        self.assertEqual([got[r] for r in runs + [plain]], [1, 1, 2, None])
+        self.assertEqual(mfv.backfill(self.conn), {1: 2, 2: 1})        # 두 번 돌려도 같음
 
     def test_filtered_column_added_to_old_eval_runs(self):
         self.search(1)

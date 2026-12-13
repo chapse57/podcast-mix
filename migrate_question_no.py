@@ -62,6 +62,7 @@ def migrate(conn, rubric, log=print):
             cur.executemany("insert into qmap values (%s, %s)", list(qmap.items()))
         conn.execute(f"""
             alter table mix.eval_runs add column if not exists filtered boolean not null default false;
+            alter table mix.eval_runs add column if not exists filter_version smallint;
             alter table mix.eval_runs add column question_no smallint check (question_no >= 1);
             update mix.eval_runs r set question_no = m.question_no from qmap m where m.question = r.question;
 
