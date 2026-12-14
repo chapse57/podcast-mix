@@ -3,7 +3,8 @@
 - limit 범위: 기본 5, 1~10 만 받는다 (MCP 클라이언트를 거쳐서)
 - 같은 영어 문장이면 도구 결과와 search.py(--filter, 거르기 v2) 결과의 에피소드 순서가 같다
 - 읽기 전용 계정 접속으로는 쓰기가 거부되고, 도구를 불러도 mix.eval_runs 가 늘지 않는다
-- 도구를 부르면 calls.log 에 한 줄 생기고, 기록이 실패해도 검색은 그대로 된다
+- 도구를 부르면 calls.log 에 한 줄 생기고, 기록이 실패해도 검색은 그대로 된다(대신 stderr 에 한 줄)
+- 앱처럼 다른 작업 폴더(C:\)에서 run.py 를 띄워도 기본 위치 mcp_server/calls.log 에 기록된다
 시험 DB(PODCAST_TEST_DB)에서 가짜 벡터로 한다.
 """
 
@@ -14,13 +15,16 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
+import uuid
 from pathlib import Path
 from unittest import mock
 
 import psycopg
 from mcp import Client
+from mcp.client.stdio import StdioServerParameters, stdio_client
 
 from tests.pgtest import (DUMP_DIR, SOURCE_DB, TEST_DB, check_container, counts_of, dump_name, fresh_mix_db,
                           make_src_dump)
@@ -112,6 +116,9 @@ class CallLogTests(unittest.TestCase):
         self.assertNotIn("results", line)
 
     def test_search_works_when_logging_fails(self):
+        quiet = contextlib.redirect_stderr(io.StringIO())   # 실패 한 줄은 다음 시험에서 본다
+        quiet.__enter__()
+        self.addCleanup(quiet.__exit__, None, None, None)
         bad = self.tmp / "no-such-dir" / "calls.log"   # 폴더가 없어 열 수 없다
         r = call(build_server(StubSearcher(), log_path=bad), {"query": "x", "limit": 3})
         self.assertFalse(r.is_error, r.content)
@@ -121,6 +128,28 @@ class CallLogTests(unittest.TestCase):
             r = call(build_server(StubSearcher(), log_path=self.log), {"query": "x"})
         self.assertFalse(r.is_error, r.content)
         self.assertFalse(calllog.record(self.log, "x", 1, object()))  # 이상한 결과여도 예외를 내지 않는다
+
+    def test_logging_failure_leaves_one_stderr_line(self):
+        bad = self.tmp / "no-such-dir" / "calls.log"
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            r = call(build_server(StubSearcher(), log_path=bad), {"query": "x", "limit": 3})
+        self.assertFalse(r.is_error, r.content)          # 검색은 그대로
+        lines = err.getvalue().splitlines()
+        self.assertEqual(len(lines), 1, lines)
+        self.assertTrue(lines[0].startswith("[podcast-mix] calls.log 기록 실패 ("), lines[0])
+        self.assertIn(str(bad), lines[0])
+        self.assertIn("FileNotFoundError", lines[0])
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertTrue(calllog.record(self.log, "x", 1, []))
+        self.assertEqual(err.getvalue(), "")             # 잘 쓰면 조용히
+
+    def test_stderr_failure_is_swallowed(self):
+        out = io.StringIO()
+        with mock.patch.object(sys, "stderr", None), contextlib.redirect_stdout(out):   # 앱이 stderr 를 안 줄 때
+            self.assertFalse(calllog.record(self.tmp / "no-such-dir" / "calls.log", "x", 1, []))
+        self.assertEqual(out.getvalue(), "", "stdout 은 MCP 통신용: 아무것도 쓰면 안 된다")
 
     def test_default_path_and_gitignored(self):
         with mock.patch.dict(os.environ, {calllog.LOG_ENV: ""}):
@@ -295,6 +324,48 @@ class McpDbTests(unittest.TestCase):
                          "episode_id, similarity) values (gen_random_uuid(), 1, 'x', 'en', 'x', 1, 1, 0.5)")
         with self.assertRaises(psycopg.errors.InsufficientPrivilege):
             conn.execute("update public.episodes set title = title where episode_id = %s", (self.ids[0],))
+
+    def test_run_py_from_other_cwd_logs_to_mcp_server_dir(self):
+        """앱처럼: 다른 작업 폴더(C:\\)에서 진짜 run.py 를 띄워 stdio 로 도구를 부른다. 기록 위치는 기본값 그대로."""
+        root = Path(ms.__file__).resolve().parent.parent
+        log = root / "mcp_server" / "calls.log"
+        cwd = Path(os.environ.get("SYSTEMDRIVE", "C:") + "\\")
+        self.assertNotEqual(cwd.resolve(), root)
+        marker = f"calls.log cwd test {uuid.uuid4()}"
+        env = {k: v for k, v in os.environ.items() if k != calllog.LOG_ENV}   # 기본 위치를 시험한다
+        env[ms.DB_ENV] = TEST_DB
+        env["PYTHONIOENCODING"] = "utf-8"
+        params = StdioServerParameters(command=str(root / ".venv" / "Scripts" / "python.exe"),
+                                       args=[str(root / "mcp_server" / "run.py")], env=env, cwd=str(cwd))
+        self.addCleanup(self.remove_log_lines, log, marker, log.exists())
+        errlog = self.tmp / f"stderr-{uuid.uuid4().hex}.txt"
+
+        async def go():
+            with open(errlog, "w", encoding="utf-8") as err:
+                async with Client(stdio_client(params, errlog=err), read_timeout_seconds=120) as c:
+                    return await c.call_tool("search_episodes", {"query": marker, "limit": 3})
+        r = asyncio.run(go())
+        self.assertFalse(r.is_error, r.content)
+        self.assertEqual(len(json.loads(r.content[0].text)["results"]), 3)
+
+        mine = [json.loads(x) for x in log.read_text(encoding="utf-8").splitlines() if marker in x]
+        self.assertEqual(len(mine), 1, mine)
+        self.assertEqual((mine[0]["query"], mine[0]["limit"], len(mine[0]["results"])), (marker, 3, 3))
+        stderr = errlog.read_text(encoding="utf-8")
+        self.assertIn(f"[podcast-mix] 호출 기록: {log} (작업 폴더 {cwd})", stderr)
+        self.assertNotIn("기록 실패", stderr)
+        self.assertFalse((cwd / "calls.log").exists() and marker in (cwd / "calls.log").read_text("utf-8", "replace"))
+
+    @staticmethod
+    def remove_log_lines(log, marker, existed):
+        """진짜 calls.log 에서 이 시험의 줄만 뺀다. 시험 전에 없던 파일이고 남은 게 없으면 지운다."""
+        if not log.exists():
+            return
+        keep = [x for x in log.read_text(encoding="utf-8").splitlines(keepends=True) if marker not in x]
+        if not keep and not existed:
+            log.unlink()
+        else:
+            log.write_text("".join(keep), encoding="utf-8")
 
 
 if __name__ == "__main__":

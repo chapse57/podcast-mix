@@ -9,6 +9,9 @@ MCP(Model Context Protocol, Claude 앱이 바깥 도구를 부르는 약속)로 
 - DB는 읽기 전용 계정 `podcast_reader`로만, 세션도 읽기 전용. `mix.eval_runs` 기록도 하지 않는다
 - 호출 기록: 부를 때마다 `mcp_server/calls.log`에 JSON 한 줄(시각, query, limit, 돌려준 순위·episode_id, 걸린 ms).
   검색이 실패하면 `error`. git에 올리지 않는다. 기록이 실패해도 검색은 된다. 위치는 환경 변수 `PODCAST_MCP_LOG`로 바꿀 수 있다
+  - 위치는 작업 폴더와 무관한 절대 경로다. 서버가 뜰 때 stderr에 `[podcast-mix] 호출 기록: <경로>`, 기록이 실패하면 `[podcast-mix] calls.log 기록 실패 ...` 한 줄.
+    앱에서는 `%LOCALAPPDATA%\Claude\Logs\mcp-server-podcast-mix.log`에서 보인다
+  - 코드를 고친 뒤에는 앱을 완전히 끄고(트레이 아이콘까지) 다시 켜야 새 코드로 뜬다
 
 ## 앱에 등록 (main에 합친 뒤, 원래 폴더 기준)
 
