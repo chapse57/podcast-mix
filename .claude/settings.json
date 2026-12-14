@@ -3,8 +3,40 @@
     "deny": [
       "Read(./.env)",
       "Read(./reader.env)",
+      "Read(**/.env)",
+      "Read(**/reader.env)",
+      "Read(**/pgpass.conf)",
+      "Read(~/AppData/Roaming/postgresql/**)",
+      "Edit(**/.env)",
+      "Edit(**/reader.env)",
+      "Edit(**/pgpass.conf)",
       "Bash(ssh:*)",
       "Bash(scp:*)"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|PowerShell|Read|Edit|MultiEdit|Write|NotebookEdit|Grep",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR/.venv/Scripts/python.exe\" \"$CLAUDE_PROJECT_DIR/.claude/hooks/guard.py\"",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR/.venv/Scripts/python.exe\" \"$CLAUDE_PROJECT_DIR/.claude/hooks/stop_tests.py\"",
+            "timeout": 1800
+          }
+        ]
+      }
     ]
   }
 }
