@@ -1,7 +1,7 @@
 """LLM 부르는 부분. pipeline 은 json(task, system, user, schema) 하나만 쓴다 → 가짜로 갈아 끼울 수 있다.
 
 키(ANTHROPIC_API_KEY)는 시스템 환경 변수로 만들지 않는다(PARALLEL.md 2회차 LLM).
-환경 변수가 있으면 그것, 없으면 SERVICE_ENV_FILE(기본: 원래 폴더 .env) 에서 그 한 줄만 읽어
+환경 변수가 있으면 그것, 없으면 SERVICE_ENV_FILE(기본: 원래 폴더 secrets/anthropic.env) 에서 그 한 줄만 읽어
 os.environ 이 아니라 클라이언트에 바로 넘긴다. 키 값은 로그·오류·health 어디에도 내보내지 않는다.
 """
 
@@ -16,9 +16,10 @@ ENV_FILE_ENV = "SERVICE_ENV_FILE"
 KEY_NAME = "ANTHROPIC_API_KEY"
 TIMEOUT_ENV = "SERVICE_LLM_TIMEOUT"   # 초. 한 번 부를 때(재시도 2번은 SDK 가 따로 한다)
 DEFAULT_TIMEOUT = 60.0
-# 원래 폴더(podcast-dev). worktree(podcast-dev-xxx) 에서 돌려도 원래 폴더 .env 를 본다
+# 원래 폴더(podcast-dev). worktree(podcast-dev-xxx) 에서 돌려도 원래 폴더의 서비스 전용 키 파일을 본다.
+# DB용 .env 에는 키를 두지 않는다(compose 의 db 컨테이너까지 받게 되므로)
 MAIN_DIR = Path(__file__).resolve().parent.parent.parent / "podcast-dev"
-DEFAULT_ENV_FILE = MAIN_DIR / ".env"
+DEFAULT_ENV_FILE = MAIN_DIR / "secrets" / "anthropic.env"
 
 
 class LLMError(Exception):

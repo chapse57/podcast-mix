@@ -35,11 +35,12 @@ main에 합치는 것은 진우만 한다.
 ### LLM
 
 - Claude API(anthropic 파이썬 SDK, `.venv`에 설치됨). 모델은 설정으로 바꾼다: 환경 변수 `SERVICE_MODEL`, 기본값 `claude-haiku-5-5`
-- 키는 `podcast-dev\.env`의 `ANTHROPIC_API_KEY`. **에이전트는 `.env`를 읽지 않는다**(훅이 막는다)
+- 키는 서비스 전용 파일 `podcast-dev\secrets\anthropic.env`의 `ANTHROPIC_API_KEY`(합친 뒤 정리에서 `.env`에서 옮김.
+  `.env`는 DB용이라 키를 두면 compose 의 db 컨테이너까지 받는다). **에이전트는 `.env`도 `secrets/`도 읽지 않는다**(훅이 막는다)
 - 키를 시스템·사용자 환경 변수로 만들지 않는다. 만들면 Claude Code가 구독 대신 그 키(유료)를 쓴다.
   서비스 프로세스가 뜰 때 자기 프로세스 안에만 넣는다(A: 환경 변수 `ANTHROPIC_API_KEY`가 없으면 `.env` 파일에서 그 한 줄만 읽어
-  `os.environ`이 아니라 클라이언트에 바로 넘긴다. 파일 위치는 환경 변수 `SERVICE_ENV_FILE`, 기본은 원래 폴더 `.env`.
-  시험은 임시 파일로 한다). compose 에서는 `env_file`로 서비스 컨테이너에만 넘긴다
+  `os.environ`이 아니라 클라이언트에 바로 넘긴다. 파일 위치는 환경 변수 `SERVICE_ENV_FILE`, 기본은 원래 폴더 `secrets\anthropic.env`.
+  시험은 임시 파일로 한다). compose 에서는 `env_file: secrets/anthropic.env`로 서비스 컨테이너에만 넘긴다
 - 시험에서는 진짜 LLM을 부르지 않는다(약속 c)
 
 ### 약속 (두 에이전트가 이걸 기준으로 따로 만든다)
@@ -67,6 +68,10 @@ main에 합치는 것은 진우만 한다.
 
 - 실패해도 예외를 던지지 않고 위 모양에 `error`를 채워 돌려준다. 못 채운 칸은 빈 목록·null
 - `limit`은 1~10. 벗어나면 `ValueError`(POST /ask 는 422)
+- (A 가 더함, 합칠 때 확인) 빈 질문(공백뿐 포함)도 `ValueError`(POST /ask 422). 예외는 이 둘(입력 잘못)뿐이다.
+  B 의 `service_answers.py`는 빈 질문은 묻지 않고, ValueError 는 "입력 오류"로 적고 다음 질문으로 간다
+- (A 가 더함) `error` 앞머리는 `llm:`, `db:` 말고 `search:`(DB 가 아닌 검색 실패, 예: e5 모델 파일)도 있다.
+  앞머리로 가르지 말고 `error`가 있으면 실패로 친다(B 의 `service_answers.py`·`grounding.py`가 그렇게 한다)
 - 기록은 `ask()`가 한다(성공·실패 모두 한 줄). 기록이 실패해도 답은 돌려주고 `error`에 적지 않는다(로그에 남긴다)
 
 **b. 기록 표 `mix.service_runs`** — `migrate_service.py`(이번 공유 준비에서 만듦)에 정해져 있다. 진우가 실행한다.

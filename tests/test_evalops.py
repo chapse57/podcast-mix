@@ -59,12 +59,16 @@ class FakeAsk:
         cands, chosen, how = self.plan[question]
         if how == "raise":
             raise RuntimeError("죽음")
+        if how == "value_error":                    # A 의 추가: 빈 질문·limit 범위 밖은 ValueError (POST /ask 422)
+            raise ValueError("질문이 비었음")
         run_id = str(uuid.uuid4())
         res = {"run_id": run_id, "question": question, "search_queries": ["fake query"], "candidates": cands,
                "picks": [], "note": None, "elapsed_ms": 12, "model": "fake-llm",
                "tokens": {"input": 100, "output": 20}, "error": None}
         if how == "error":
             res.update(error="llm: 시간 초과 (가짜)", candidates=[], tokens={"input": 0, "output": 0})
+        elif how == "search_error":                 # A 의 추가: error 앞머리 search: (검색 실패, 예: 모델 파일)
+            res.update(error="search: OSError: e5 모델 파일 없음 (가짜)", candidates=[], search_queries=["q"])
         elif how == "empty":
             res["note"] = "좋은 후보가 없습니다"
         else:
@@ -168,6 +172,34 @@ class EvalOpsDbTests(DbCase):
         self.assertEqual((stats["errors"], stats["saved"], stats["no_record"]), (1, 1, 1))
         self.assertTrue(any("service_runs 에 이 run_id 기록이 없음" in x for x in lines))
         self.assertEqual(len(self.service_rows()), 2)                          # 기록이 없어도 채점에는 넣는다
+
+    def test_a_additions(self):
+        """A 가 보고한 약속 a 추가 두 가지: 빈 질문 ValueError, error 앞머리 search:."""
+        i = self.ids
+        plan = {RUBRIC.get(1).ko: ([], [], "search_error"), RUBRIC.get(2).ko: ([], [], "value_error"),
+                RUBRIC.get(3).ko: (i[20:28], i[20:25], "ok")}
+        stats, lines = self.run_sa(FakeAsk(self.conn, self.eps, plan))
+        self.assertEqual((stats["errors"], stats["saved"], stats["asked"]), (2, 1, 3))   # 나머지 질문은 돈다
+        self.assertTrue(any("실패 — search: OSError" in x for x in lines))
+        self.assertTrue(any("입력 오류" in x and "질문이 비었음" in x for x in lines))
+        self.assertEqual({r[1] for r in self.service_rows()}, {3})
+
+        # 근거 검사: search: 실패 실행은 채점 범위에 없고, --all 이어도 고른 것 0개로 센다
+        runs = gr.scope_run_ids(self.conn)
+        self.assertEqual(len(runs), 1)
+        all_runs = gr.scope_run_ids(self.conn, all_runs=True)
+        self.assertEqual(len(all_runs), 2)
+        s = gr.summarize(self.conn, all_runs)
+        self.assertEqual((s["runs"], s["picks"], s["outside"], s["no_record"]), (2, 5, 0, 0))
+
+    def test_empty_question_not_asked(self):
+        """빈 질문은 묻지 않는다(ask 가 ValueError 를 내기 전에)."""
+        ask = FakeAsk(self.conn, self.eps, {})
+        rubric = mock.Mock()
+        rubric.get.return_value = mock.Mock(ko="  ", label="빈 질문")
+        stats, lines = sa.run(self.conn, [1], ask, save=True, out=Scripted([]).out, rubric=rubric), None
+        self.assertEqual(ask.calls, [])
+        self.assertEqual((stats["asked"], stats["errors"], stats["saved"]), (0, 1, 0))
 
     def test_limit_passed(self):
         ask = FakeAsk(self.conn, self.eps, self.plan)

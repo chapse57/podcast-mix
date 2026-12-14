@@ -170,8 +170,10 @@ class KeyTests(unittest.TestCase):
             self.assertEqual(sl.AnthropicLLM().model, "claude-sonnet-5-5")
 
     def test_default_env_file_is_main_folder(self):
-        self.assertEqual(sl.DEFAULT_ENV_FILE.parent.name, "podcast-dev")
-        self.assertEqual(sl.DEFAULT_ENV_FILE.name, ".env")
+        # 서비스 전용 키 파일: 원래 폴더 secrets/anthropic.env (DB용 .env 가 아니다)
+        self.assertEqual(sl.DEFAULT_ENV_FILE.parent.parent.name, "podcast-dev")
+        self.assertEqual(sl.DEFAULT_ENV_FILE.parent.name, "secrets")
+        self.assertEqual(sl.DEFAULT_ENV_FILE.name, "anthropic.env")
 
 
 # ---- AnthropicLLM (가짜 클라이언트) ---------------------------------------------

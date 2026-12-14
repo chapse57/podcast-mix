@@ -1,7 +1,7 @@
 """PreToolUse 훅: 도구가 실행되기 전에 보고 막는다.
 
 막는 것
-1. 비밀번호 파일(.env, reader.env, *.env, pgpass.conf, %APPDATA%\\postgresql)을
+1. 비밀번호 파일(.env, reader.env, *.env, pgpass.conf, %APPDATA%\\postgresql, secrets/ 아래 전부)을
    Read·Edit·Write·Grep 로 열거나, 셸 명령(Bash·PowerShell)에 이름이 나오는 것
 2. podcast DB 구조 변경: psql·docker exec·python 등으로 ALTER/CREATE/DROP/TRUNCATE
    (dropdb·createdb·pg_restore 포함)를 podcast DB 에 보내는 것. 시험 DB(podcast_test*)는 허용
@@ -30,6 +30,7 @@ SECRET_RE = re.compile(
     r"|pgpass"                                            # pgpass.conf, .pgpass, PGPASSFILE
     r"|roaming[\\/]+postgresql|appdata%?[\\/]+postgresql"  # %APPDATA%\postgresql 폴더
     r"|\.en[*?\[]|\*\.env|\.e\*"                          # 와일드카드로 우회: .en? .e* *.env
+    r"|(?<![\w-])secrets(?:[\\/]|$)"                      # secrets/ 폴더(anthropic.env, db_passwords 등)
 )
 PATH_KEYS = ("file_path", "path", "notebook_path", "glob")
 FILE_TOOLS = {"Read", "Edit", "MultiEdit", "Write", "NotebookEdit", "NotebookRead", "Grep"}

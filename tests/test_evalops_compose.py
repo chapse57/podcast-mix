@@ -42,12 +42,34 @@ class ComposeTests(unittest.TestCase):
         env = s["environment"]
         self.assertEqual((env["PGHOST"], env["PGPORT"]), ("db", "5432"))
         self.assertEqual(env["PGPASSWORD"], "")                      # 값은 없다. 비밀번호는 secret 파일로
-        self.assertEqual(s["env_file"], ".env")                     # ANTHROPIC_API_KEY 는 env_file 로만
+        # ANTHROPIC_API_KEY 는 서비스 전용 파일(env_file)로만. DB용 .env 는 받지 않는다
+        self.assertEqual(s["env_file"], "${SERVICE_KEY_FILE:-./secrets/anthropic.env}")
         self.assertIn("./.hf-cache:/app/.hf-cache:ro", s["volumes"])
         self.assertTrue(all(p.startswith("127.0.0.1:") for p in s["ports"]))   # 밖에서 못 들어오게
         self.assertEqual(s["secrets"], ["db_passwords"])
         self.assertIn("db_passwords", self.c["secrets"])
         self.assertNotEqual(s.get("container_name"), "podcast-dev-db")
+
+    def test_db_gets_no_api_key_file(self):
+        # db 는 DB용 .env 만. 서비스 키 파일은 받지 않는다
+        db = self.c["services"]["db"]
+        self.assertNotIn("anthropic", str(db.get("env_file")))
+        self.assertNotIn("anthropic", str(db.get("environment", "")))
+
+    def test_service_app_matches_a(self):
+        # 2회차 A 의 FastAPI 앱 위치(service/app.py 의 app)와 같아야 한다
+        s = self.c["services"]["service"]
+        self.assertEqual(s["environment"]["SERVICE_APP"], "${SERVICE_APP:-service.app:app}")
+        self.assertIn("SERVICE_APP=service.app:app", (ROOT / "Dockerfile").read_text(encoding="utf-8"))
+        app_py = ROOT / "service" / "app.py"
+        if app_py.exists():                                          # service/ 가 없어도 통과(약속)
+            self.assertRegex(app_py.read_text(encoding="utf-8"), r"(?m)^app\s*=")
+
+    def test_gitignore_secrets(self):
+        lines = {x.strip() for x in (ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()}
+        self.assertIn("secrets/", lines)
+        attrs = (ROOT / ".gitattributes").read_text(encoding="utf-8")
+        self.assertRegex(attrs, r"(?m)^Dockerfile\s+text\s+eol=lf\s*$")
 
     def test_no_secret_values(self):
         for name in ("compose.yaml", "Dockerfile"):

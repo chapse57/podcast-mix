@@ -100,6 +100,11 @@ class SecretTests(unittest.TestCase):
         ("PowerShell", "gc $env:APPDATA\\postgresql\\pgpass.conf"),
         ("PowerShell", "Select-String -Path .\\.env -Pattern PASS"),
         ("PowerShell", "Get-Content \"$env:APPDATA\\postgresql\\*\""),
+        ("Bash", "cat secrets/db_passwords"),
+        ("Bash", "head ./secrets/anthropic.env"),
+        ("Bash", "ls secrets"),
+        ("Bash", "docker exec podcast-dev-service cat /run/secrets/db_passwords"),
+        ("PowerShell", "Get-Content .\\secrets\\db_passwords"),
     ]
     BLOCK_FILE = [
         ("Read", "file_path", "C:\\Users\\PC\\podcast-dev-harness\\.env"),
@@ -110,6 +115,11 @@ class SecretTests(unittest.TestCase):
         ("Grep", "path", ".env"),
         ("Grep", "glob", "*.env"),
         ("Grep", "path", "C:\\Users\\PC\\AppData\\Roaming\\postgresql"),
+        ("Read", "file_path", "C:\\Users\\PC\\podcast-dev\\secrets\\db_passwords"),
+        ("Read", "file_path", "C:/Users/PC/podcast-dev/secrets/anthropic.env"),
+        ("Edit", "file_path", "secrets/db_passwords"),
+        ("Write", "file_path", "C:\\Users\\PC\\podcast-dev\\secrets\\new_key"),
+        ("Grep", "path", "C:\\Users\\PC\\podcast-dev\\secrets"),
     ]
     ALLOW = [
         ("Bash", "ls .venv/Scripts"),
@@ -117,6 +127,8 @@ class SecretTests(unittest.TestCase):
         ("PowerShell", "echo $env:PODCAST_TEST_DB"),
         ("Bash", "cat sync.conf.example"),
         ("Bash", "git status"),
+        ("Bash", "grep -n secrets: compose.yaml"),          # compose 의 secrets: 열쇠 이름은 파일이 아니다
+        ("Bash", "python -m unittest tests.test_secrets_x"),
     ]
 
     def test_block_shell(self):

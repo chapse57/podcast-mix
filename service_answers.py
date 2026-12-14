@@ -39,9 +39,14 @@ def load_ask():
 
 
 def call_ask(ask, question, limit):
-    """ask 는 실패해도 예외를 던지지 않기로 했지만(약속 a), 던지면 error 로 바꿔 다음 질문으로 간다."""
+    """ask 는 실패해도 예외를 던지지 않기로 했지만(약속 a), 던지면 error 로 바꿔 다음 질문으로 간다.
+    ValueError 는 약속대로 입력이 잘못된 것(빈 질문, limit 1~10 밖)이라 따로 적는다.
+    error 앞머리는 llm:·db:·search: 등 무엇이든 실패로 친다(앞머리로 가르지 않는다)."""
     try:
         res = ask(question, limit)
+    except ValueError as e:
+        return {"run_id": None, "picks": [], "candidates": [], "note": None,
+                "error": f"입력 오류(빈 질문·limit 범위): {e}"}
     except Exception as e:  # noqa: BLE001 — 질문 하나가 죽어도 나머지는 돈다
         return {"run_id": None, "picks": [], "candidates": [], "note": None, "error": f"ask 예외: {e!r}"}
     if not isinstance(res, dict):
@@ -69,10 +74,14 @@ def run(conn, numbers, ask, limit=DEFAULT_LIMIT, save=True, out=print, rubric=No
     stats = dict.fromkeys(("asked", "saved", "skipped", "errors", "empty", "outside", "no_record"), 0)
     for no in numbers:
         q = rubric.get(no)
-        res = call_ask(ask, q.ko, limit)
-        stats["asked"] += 1
         out("")
         out(f"## {q.label}")
+        if not (q.ko or "").strip():                    # ask 는 빈 질문에 ValueError(422). 묻지 않는다
+            stats["errors"] += 1
+            out("기록 안 함: 한국어 질문이 비었음 (RUBRIC.md 확인)")
+            continue
+        res = call_ask(ask, q.ko, limit)
+        stats["asked"] += 1
         meta = [f"run_id {res.get('run_id')}", f"모델 {res.get('model')}", f"{res.get('elapsed_ms')}ms"]
         tokens = res.get("tokens") or {}
         if tokens:

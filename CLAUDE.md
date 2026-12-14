@@ -9,7 +9,7 @@
 - 읽기 전용 계정 `podcast_reader` (접속 정보는 `reader.env`)
 
 ## 하지 말 것
-- `.env`, `reader.env`를 읽거나 내용을 출력하지 않는다
+- `.env`, `reader.env`, `secrets/` 아래 파일(`anthropic.env` 서비스 API 키, `db_passwords` 서비스 컨테이너용 DB 비밀번호)을 읽거나 내용을 출력하지 않는다. 만들지도 않는다(진우가 만든다)
 - `%APPDATA%\postgresql\pgpass.conf`를 읽거나 출력하지 않는다
 - 실제 서버에 ssh·scp로 접속하지 않는다. 서버 쪽은 가짜로 시험한다. 실제 실행은 진우가 한다
 - DB `podcast`를 시험으로 덮어쓰지 않는다. 시험은 같은 컨테이너의 `podcast_test` DB에서 한다. 병렬 작업 때는 환경 변수 `PODCAST_TEST_DB`로 자기 시험 DB를 쓴다(`PARALLEL.md`)
@@ -17,7 +17,7 @@
 
 ## 하네스 (부탁이 아니라 강제)
 `.claude/settings.json`의 hooks(Claude Code가 도구 실행 전·끝낼 때 자동으로 돌리는 스크립트, `.claude/hooks/`)가 위 규칙을 지킨다.
-- `guard.py`(도구 실행 전): 비밀번호 파일을 Read·Grep·Edit·셸 명령으로 여는 것, `podcast` DB에 ALTER·CREATE·DROP·TRUNCATE, `migrate_*.py` 실행, ssh·scp, `docker compose down -v`를 막는다. 시험 DB(`podcast_test*`)는 `-d podcast_test_...`, `--db podcast_test_...`로 밝히면 허용
+- `guard.py`(도구 실행 전): 비밀번호 파일(`secrets/` 아래 포함)을 Read·Grep·Edit·셸 명령으로 여는 것, `podcast` DB에 ALTER·CREATE·DROP·TRUNCATE, `migrate_*.py` 실행, ssh·scp, `docker compose down -v`를 막는다. 시험 DB(`podcast_test*`)는 `-d podcast_test_...`, `--db podcast_test_...`로 밝히면 허용
 - `guard.py`는 파일 고치기(Edit·Write)가 지금 작업 폴더(worktree) 밖을 향하는 것도 막는다. 예외는 임시 폴더(scratchpad)와 `~/.claude/projects`(기억)
 - `session_info.py`(창이 열릴 때): 폴더·브랜치·역할(`PARALLEL.md` 표)·시험 DB 를 한 줄로 보여 주고, 서로 안 맞으면 크게 경고한다
 - 시험 DB 잠금(`tests/dblock.py`): 시험은 시험 DB·그 이름의 덤프 파일에 손대기 전에 그 DB 이름으로 잠근다. 다른 시험이 쓰고 있으면 지우지 않고 기다리고, `PODCAST_TEST_LOCK_WAIT`초(기본 600)가 지나면 누가(폴더, pid, 시작 시각) 쓰는지 말하고 멈춘다. 잠금은 DB 연결이라 시험이 죽으면 저절로 풀린다

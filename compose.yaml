@@ -25,12 +25,13 @@ services:
       db:
         condition: service_healthy
     restart: unless-stopped
-    # ANTHROPIC_API_KEY 는 .env 에서 이 컨테이너에만. 값은 이 파일에 적지 않는다
-    env_file: .env
+    # ANTHROPIC_API_KEY 는 서비스 전용 파일에서 이 컨테이너에만(db 는 .env 만 받는다). 값은 이 파일에 적지 않는다
+    # 파일 모양(한 줄): ANTHROPIC_API_KEY=... 진우가 만든다. git 에 넣지 않는다(.gitignore secrets/)
+    env_file: ${SERVICE_KEY_FILE:-./secrets/anthropic.env}
     environment:
       PGHOST: db
       PGPORT: "5432"
-      # .env 에 PGPASSWORD 가 있더라도 비운다: 두 계정(podcast, podcast_reader)의 비밀번호는 아래 secret 파일로
+      # 키 파일에 PGPASSWORD 가 잘못 들어가도 비운다: 두 계정(podcast, podcast_reader)의 비밀번호는 아래 secret 파일로
       PGPASSWORD: ""
       SERVICE_MODEL: ${SERVICE_MODEL:-claude-haiku-5-5}
       SERVICE_APP: ${SERVICE_APP:-service.app:app}

@@ -25,12 +25,13 @@ cd C:\Users\PC\podcast-dev
 |---|---|---|
 | `SERVICE_MODEL` | `claude-haiku-5-5` | 답 쓰는 LLM 모델 |
 | `SERVICE_DB` | `podcast` | 검색·기록할 DB |
-| `SERVICE_ENV_FILE` | 원래 폴더 `podcast-dev\.env` | `ANTHROPIC_API_KEY`를 찾을 파일 |
+| `SERVICE_ENV_FILE` | 원래 폴더 `podcast-dev\secrets\anthropic.env` | `ANTHROPIC_API_KEY`를 찾을 파일(서비스 전용, git 제외) |
 | `SERVICE_LLM_TIMEOUT` | `60` | LLM 한 번 부를 때 기다리는 초(SDK가 2번 더 재시도) |
 | `PGHOST`, `PGPORT` | `127.0.0.1`, `5435` | DB 위치 (`mixdb.connect`가 읽는다) |
 
 API 키: 환경 변수 `ANTHROPIC_API_KEY`가 있으면 그것, 없으면 `SERVICE_ENV_FILE`에서 그 한 줄만 읽어
 클라이언트에 바로 넘긴다. 시스템·사용자 환경 변수로 만들지 않는다(만들면 Claude Code가 구독 대신 유료 키를 쓴다).
+키는 DB용 `.env`에 두지 않는다(compose 의 db 컨테이너까지 받게 된다). compose 에서는 `env_file: secrets/anthropic.env`로 서비스 컨테이너에만.
 DB 비밀번호는 지금처럼 `pgpass.conf`.
 
 ## 질문 하나 바로 묻기 (진짜 LLM 호출, 돈이 든다)

@@ -9,6 +9,7 @@
      판정 표는 mix.grounding_judgments (migrate_grounding.py, 진우가 실행)
 
 대상: 기본은 채점에 넣은 서비스 실행(eval_runs 방식 service, service_answers.py). --all 이면 service_runs 전부.
+실패한 실행(error 앞머리 llm:·db:·search: 무엇이든)은 picks 가 비어 있어 고른 것 0개로 센다.
 
 순서:
   .venv\\Scripts\\python grounding.py check [--all]            표: 결과 밖·근거 문장·지어낸 소개 판정
