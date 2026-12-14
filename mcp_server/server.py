@@ -4,6 +4,8 @@
 """
 
 import threading
+import time
+from pathlib import Path
 from typing import Annotated
 
 import anyio
@@ -11,6 +13,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field
 
+from mcp_server import calllog
 from mcp_server.searcher import DEFAULT_LIMIT, MAX_LIMIT, Searcher
 
 INSTRUCTIONS = (
@@ -26,8 +29,10 @@ TOOL_DESCRIPTION = (
     "title, the start of the show notes (ads and links removed), an episode link and a similarity score.")
 
 
-def build_server(searcher=None):
+def build_server(searcher=None, log_path=None):
+    """log_path: 호출 기록 파일 (기본 calllog.default_path(), 시험에서 바꾼다)."""
     searcher = searcher or Searcher()
+    log_path = Path(log_path) if log_path else calllog.default_path()
     server = MCPServer("podcast-mix", instructions=INSTRUCTIONS)
 
     @server.tool(name="search_episodes", description=TOOL_DESCRIPTION)
@@ -35,13 +40,19 @@ def build_server(searcher=None):
             query: Annotated[str, Field(min_length=1, description="English sentence (translate Korean first)")],
             limit: Annotated[int, Field(ge=1, le=MAX_LIMIT, description=f"1-{MAX_LIMIT}")] = DEFAULT_LIMIT,
     ) -> dict:
+        start = time.perf_counter()
         try:
             results = await anyio.to_thread.run_sync(searcher.search, query, limit)
-        except ValueError as e:
-            raise ToolError(str(e)) from e
+        except Exception as e:
+            calllog.record(log_path, query, limit, elapsed=time.perf_counter() - start, error=e)
+            if isinstance(e, ValueError):
+                raise ToolError(str(e)) from e
+            raise
+        calllog.record(log_path, query, limit, results, time.perf_counter() - start)
         return {"query": query, "results": results}
 
     server.searcher = searcher
+    server.log_path = log_path
     return server
 
 

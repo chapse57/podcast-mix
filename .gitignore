@@ -5,3 +5,4 @@ dump/
 __pycache__/
 .venv/
 .hf-cache/
+mcp_server/calls.log

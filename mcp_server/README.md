@@ -7,6 +7,8 @@ MCP(Model Context Protocol, Claude 앱이 바깥 도구를 부르는 약속)로 
 - 검색: e5 + 거르기 v2. `search.py 문장 --model e5 --lang en --filter`와 순서가 같다(시험으로 확인)
 - 돌려주는 것: 채널, 제목, 쇼노트 앞부분 300자(홍보·링크 문장 뺀 것), 에피소드 링크(Apple 팟캐스트), 유사도
 - DB는 읽기 전용 계정 `podcast_reader`로만, 세션도 읽기 전용. `mix.eval_runs` 기록도 하지 않는다
+- 호출 기록: 부를 때마다 `mcp_server/calls.log`에 JSON 한 줄(시각, query, limit, 돌려준 순위·episode_id, 걸린 ms).
+  검색이 실패하면 `error`. git에 올리지 않는다. 기록이 실패해도 검색은 된다. 위치는 환경 변수 `PODCAST_MCP_LOG`로 바꿀 수 있다
 
 ## 앱에 등록 (main에 합친 뒤, 원래 폴더 기준)
 

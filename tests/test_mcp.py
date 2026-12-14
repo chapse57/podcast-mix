@@ -3,6 +3,7 @@
 - limit 범위: 기본 5, 1~10 만 받는다 (MCP 클라이언트를 거쳐서)
 - 같은 영어 문장이면 도구 결과와 search.py(--filter, 거르기 v2) 결과의 에피소드 순서가 같다
 - 읽기 전용 계정 접속으로는 쓰기가 거부되고, 도구를 불러도 mix.eval_runs 가 늘지 않는다
+- 도구를 부르면 calls.log 에 한 줄 생기고, 기록이 실패해도 검색은 그대로 된다
 시험 DB(PODCAST_TEST_DB)에서 가짜 벡터로 한다.
 """
 
@@ -10,7 +11,9 @@ import asyncio
 import contextlib
 import io
 import json
+import os
 import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -28,6 +31,7 @@ import mixdb  # noqa: E402
 import search  # noqa: E402
 import textfilter  # noqa: E402
 from embedding import MODELS  # noqa: E402
+from mcp_server import calllog  # noqa: E402
 from mcp_server import searcher as ms  # noqa: E402
 from mcp_server.server import build_server  # noqa: E402
 
@@ -35,6 +39,20 @@ SRC_DUMP = DUMP_DIR / dump_name("test-mcp-src.dump")
 E5 = MODELS["e5-small"]
 RUBRIC = ev.load_rubric()
 Q_EN = [RUBRIC.get(n).en for n in (1, 2, 3)]
+
+_LOG_TMP = None
+
+
+def setUpModule():
+    """기본 경로로 만든 서버도 진짜 mcp_server/calls.log 에 쓰지 않게 한다."""
+    global _LOG_TMP
+    _LOG_TMP = tempfile.mkdtemp()
+    os.environ[calllog.LOG_ENV] = str(Path(_LOG_TMP) / "calls.log")
+
+
+def tearDownModule():
+    os.environ.pop(calllog.LOG_ENV, None)
+    shutil.rmtree(_LOG_TMP, ignore_errors=True)
 
 
 def call(server, args):
@@ -52,6 +70,65 @@ class StubSearcher:
         ms.check_limit(limit)
         self.calls.append((query, limit))
         return [{"rank": 1, "episode_id": 1}]
+
+
+class CallLogTests(unittest.TestCase):
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.log = self.tmp / "calls.log"
+
+    def lines(self):
+        return [json.loads(x) for x in self.log.read_text(encoding="utf-8").splitlines()]
+
+    def test_one_line_per_call(self):
+        stub = StubSearcher()
+        stub.search = lambda q, lim: [{"rank": 1, "episode_id": 42, "title": "a"},
+                                      {"rank": 2, "episode_id": 7, "title": "b"}]
+        server = build_server(stub, log_path=self.log)
+        self.assertFalse(call(server, {"query": "I need relationship advice", "limit": 2}).is_error)
+        self.assertEqual(len(self.lines()), 1)
+        self.assertFalse(call(server, {"query": "관계 조언"}).is_error)
+        first, second = self.lines()
+        self.assertEqual(set(first), {"time", "query", "limit", "results", "elapsed_ms"})
+        self.assertEqual(first["query"], "I need relationship advice")
+        self.assertEqual(first["limit"], 2)
+        self.assertEqual(first["results"], [{"rank": 1, "episode_id": 42}, {"rank": 2, "episode_id": 7}])
+        self.assertIsInstance(first["elapsed_ms"], int)
+        self.assertGreaterEqual(first["elapsed_ms"], 0)
+        self.assertRegex(first["time"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d$")
+        self.assertEqual((second["query"], second["limit"]), ("관계 조언", 5))  # 한글 그대로, 기본 limit
+
+    def test_search_error_logged(self):
+        def boom(q, lim):
+            raise ValueError("query 가 비어 있음")
+        stub = StubSearcher()
+        stub.search = boom
+        r = call(build_server(stub, log_path=self.log), {"query": "   "})
+        self.assertTrue(r.is_error)
+        (line,) = self.lines()
+        self.assertEqual(line["error"], "query 가 비어 있음")
+        self.assertNotIn("results", line)
+
+    def test_search_works_when_logging_fails(self):
+        bad = self.tmp / "no-such-dir" / "calls.log"   # 폴더가 없어 열 수 없다
+        r = call(build_server(StubSearcher(), log_path=bad), {"query": "x", "limit": 3})
+        self.assertFalse(r.is_error, r.content)
+        self.assertEqual(json.loads(r.content[0].text)["results"], [{"rank": 1, "episode_id": 1}])
+        self.assertFalse(bad.exists())
+        with mock.patch("builtins.open", side_effect=PermissionError("잠김")):
+            r = call(build_server(StubSearcher(), log_path=self.log), {"query": "x"})
+        self.assertFalse(r.is_error, r.content)
+        self.assertFalse(calllog.record(self.log, "x", 1, object()))  # 이상한 결과여도 예외를 내지 않는다
+
+    def test_default_path_and_gitignored(self):
+        with mock.patch.dict(os.environ, {calllog.LOG_ENV: ""}):
+            self.assertEqual(calllog.default_path(), Path(ms.__file__).resolve().parent / "calls.log")
+        self.assertEqual(build_server(StubSearcher()).log_path, Path(os.environ[calllog.LOG_ENV]))
+        root = Path(ms.__file__).resolve().parent.parent
+        r = subprocess.run(["git", "check-ignore", "-q", "mcp_server/calls.log"], cwd=root)
+        self.assertEqual(r.returncode, 0, "mcp_server/calls.log 가 .gitignore 에 없다")
 
 
 class LimitTests(unittest.TestCase):
