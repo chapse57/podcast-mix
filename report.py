@@ -4,6 +4,8 @@
      상위 5개 점수·판정·0점 수·2점 수. 옛 판 거르기(v1) 칸은 숨긴다.
      Claude 앱(MCP) 답을 app_answers.py --measured 로 넣었으면 같은 모델(e5) 칸들 바로 옆에 '앱' 칸
      (앱이 보여 준 순서, 못 찾은 답은 빠짐, 측정용 아닌 앱 답은 안 씀).
+     RAG 서비스 답을 service_answers.py 로 넣었으면 앱 칸 옆에 '서비스' 칸(서비스가 고른 순서), 그리고
+     서비스 칸 최근 실행의 근거 검사: 결과 밖 n개, 지어낸 소개 n개 (grounding.py).
 칸마다 '채널최대 N' = 상위 5개 중 한 채널이 차지한 최대 개수.
 쇼 정보 비교(e5_show 실행이 있으면): e5 en 거름v2 / e5_show en 거름v2 / e5_show en 거름v2(short 끔) 세 칸과,
 short 끔 칸에서 거름v2 였으면 빠졌을 에피소드(점수 뒤 ^) 표.
@@ -18,10 +20,11 @@ short 끔 칸에서 거름v2 였으면 빠졌을 에피소드(점수 뒤 ^) 표.
 import argparse
 import sys
 
+import grounding
 import mixdb
 import textfilter
 from embedding import MODELS
-from evaluation import (APP, CIRCLED, CLAUDE, JINWOO, PASS, column_mode, compare_table, dropped_by_filter,
+from evaluation import (APP, CIRCLED, CLAUDE, JINWOO, PASS, SERVICE, column_mode, compare_table, dropped_by_filter,
                         report_rows)
 
 
@@ -42,15 +45,17 @@ def short(model):
     return model.split("/")[-1]
 
 
-MODE_ORDER = {"ko": 0, "en": 1, APP: 2}
+MODE_ORDER = {"ko": 0, "en": 1, APP: 2, SERVICE: 3}
 
 
 def col_name(col):
-    """앱 칸은 '앱 (e5 거름v2)': 앱이 쓴 검색 도구가 e5 + 거르기 v2 다."""
+    """앱 칸은 '앱 (e5 거름v2)': 앱이 쓴 검색 도구가 e5 + 거르기 v2 다. 서비스 칸도 같은 모양."""
     model, mode, filter_version = col
     fv = f" 거름v{filter_version}" if filter_version else ""
     if mode == APP:
         return f"앱 ({short(model)}{fv})"
+    if mode == SERVICE:
+        return f"서비스 ({short(model)}{fv})"
     return f"{short(model)} {mode}{fv}"
 
 
@@ -61,7 +66,8 @@ def fmt_cell(x, marks=None):
 
 def print_summary(table, show_old=False):
     cols = [c for c in table if show_old or c[2] is None or c[2] >= textfilter.VERSION]
-    cols.sort(key=lambda c: (c[0], c[1] == APP, c[2] or 0, MODE_ORDER.get(c[1], 9)))  # 모델 → (앱은 그 모델 칸 끝) → 거르기 판 → ko·en
+    # 모델 → (앱·서비스는 그 모델 칸 끝) → 거르기 판 → ko·en·앱·서비스
+    cols.sort(key=lambda c: (c[0], c[1] in (APP, SERVICE), c[2] or 0, MODE_ORDER.get(c[1], 9)))
     nos = sorted({no for c in cols for no in table[c]})
     print("## 요약 (모델·방식·거르기 조합마다, 질문마다 최근 실행. * = claude 판정)")
     print("| 질문 | " + " | ".join(col_name(c) for c in cols) + " |")
@@ -125,6 +131,29 @@ def print_show_compare(conn, table):
         print(f"| {CIRCLED[no - 1]} | {rank} | {cell(show)} | {cell(title)} | {reason} |")
 
 
+def print_grounding(conn, table):
+    """서비스 칸(질문마다 최근 실행)의 근거 검사: 결과 밖, 근거 문장, 지어낸 소개. 서비스 칸이 없으면 안 보인다."""
+    cols = sorted(c for c in table if c[1] == SERVICE)
+    if not cols:
+        return
+    print()
+    print("## 서비스 근거 검사 (서비스 칸의 질문마다 최근 실행, grounding.py)")
+    print("| 칸 | 질문 | 고른 수 | 결과 밖 | 근거 문장이 쇼노트에 없음 | 지어낸 소개 | 소개 판정 안 함 |")
+    print("|---|---|---|---|---|---|---|")
+    run_ids = []
+    for c in cols:
+        for no in sorted(table[c]):
+            run_id = table[c][no]["run_id"]
+            run_ids.append(run_id)
+            s = grounding.summarize(conn, [run_id])
+            made_up = s["made_up"] if s["table"] else "?"
+            note = " (service_runs 기록 없음)" if s["no_record"] else ""
+            print(f"| {col_name(c)} | {CIRCLED[no - 1]}{note} | {s['picks']} | {s['outside']} | {s['evidence_bad']} "
+                  f"| {made_up} | {s['unjudged'] if s['table'] else '?'} |")
+    print()
+    print("합계: " + grounding.summary_line(grounding.summarize(conn, run_ids)))
+
+
 def print_runs(rows):
     print()
     print("## 실행별")
@@ -171,6 +200,7 @@ def main(argv=None):
         table = compare_table(rows)
         print_summary(table, show_old=args.all)
         print_show_compare(conn, table)
+        print_grounding(conn, table)
         if args.all:
             print_runs(rows)
             print_dropped(conn, MODELS["e5-small"].name)

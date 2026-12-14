@@ -8,5 +8,50 @@ services:
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./dump:/dump:ro
+    # 서비스가 'DB 준비됨'을 기다리는 데 쓴다 (depends_on: service_healthy)
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U podcast -d podcast"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+  # RAG 서비스 (service/, FastAPI: POST /ask, GET /health). 이미지는 Dockerfile
+  service:
+    build: .
+    image: podcast-dev-service
+    container_name: podcast-dev-service
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+    # ANTHROPIC_API_KEY 는 .env 에서 이 컨테이너에만. 값은 이 파일에 적지 않는다
+    env_file: .env
+    environment:
+      PGHOST: db
+      PGPORT: "5432"
+      # .env 에 PGPASSWORD 가 있더라도 비운다: 두 계정(podcast, podcast_reader)의 비밀번호는 아래 secret 파일로
+      PGPASSWORD: ""
+      SERVICE_MODEL: ${SERVICE_MODEL:-claude-haiku-5-5}
+      SERVICE_APP: ${SERVICE_APP:-service.app:app}
+    secrets:
+      - db_passwords
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - ./.hf-cache:/app/.hf-cache:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 120s
+
+# libpq 비밀번호 파일 모양(한 줄에 하나): db:5432:*:podcast:비밀번호 / db:5432:*:podcast_reader:비밀번호
+# 진우가 만든다. git 에 넣지 않는다
+secrets:
+  db_passwords:
+    file: ${SERVICE_DB_PASSWORDS_FILE:-./secrets/db_passwords}
+
 volumes:
   pgdata:
