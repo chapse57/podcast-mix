@@ -16,6 +16,7 @@ HOOKS = ROOT / ".claude" / "hooks"
 sys.path.insert(0, str(HOOKS))
 import guard  # noqa: E402
 import harness_common as hc  # noqa: E402
+import session_info  # noqa: E402
 import stop_tests  # noqa: E402
 
 PY = sys.executable
@@ -296,6 +297,25 @@ class StopTests(unittest.TestCase):
         for name in ("podcast_test_stop", "podcast_test_mcp_stop"):              # pgtest 가 받는 이름
             self.assertRegex(name, r"^podcast_test(_[a-z0-9_]+)?$")
 
+    def test_lock_busy_is_not_code_failure(self):
+        from tests import dblock
+        self.assertEqual(stop_tests.LOCK_MARK, dblock.MARK)
+        who = (f"{dblock.MARK} 시험 DB podcast_test_stop 를 C:\\x\\podcast-dev (pid 1, 2026-12-14 15:00:00 시작) 이 "
+               "쓰고 있음. 600초 기다렸지만 안 끝나 멈춤 — DB 를 지우지 않았다")
+
+        def run(modules):
+            return 1, f"ERROR: setUpClass\ntests.dblock.LockBusy: {who}\nRan 3 tests in 600s\n\nFAILED (errors=1)", 600.0
+        stop_tests.run_tests = run
+        out = self.stop()
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("코드 실패가 아니다", out["reason"])
+        self.assertIn("C:\\x\\podcast-dev (pid 1, 2026-12-14 15:00:00 시작)", out["reason"])
+        self.assertIn("잠금", out["systemMessage"])
+        self.assertIn("| 시험 | 잠금·막음 |", self.log_lines()[-1])
+
+    def test_fast_suite_has_lock_tests(self):
+        self.assertIn("tests.test_dblock", stop_tests.FAST_TESTS)
+
     def test_fingerprint_is_tree_hash(self):
         fp = self.saved_fns[1]()
         self.assertRegex(fp or "", r"^[0-9a-f]{40}$")
@@ -321,6 +341,8 @@ class SettingsTests(unittest.TestCase):
             self.assertIn(tool, matchers)
         self.assertTrue(any("guard.py" in c["command"] for h in pre for c in h["hooks"]))
         self.assertTrue(any("stop_tests.py" in c["command"] for h in s["hooks"]["Stop"] for c in h["hooks"]))
+        self.assertTrue(any("session_info.py" in c["command"]
+                            for h in s["hooks"]["SessionStart"] for c in h["hooks"]))
         deny = " ".join(s["permissions"]["deny"])
         for word in (".env", "reader.env", "pgpass.conf"):
             self.assertIn(word, deny)
@@ -341,6 +363,147 @@ class SettingsTests(unittest.TestCase):
         r = subprocess.run(["git", "check-ignore", ".claude/harness.log", ".claude/hooks/state.json"],
                            cwd=ROOT, capture_output=True, text=True)
         self.assertEqual(len(r.stdout.split()), 2)
+
+
+class OutsideTests(unittest.TestCase):
+    """작업 폴더(CLAUDE_PROJECT_DIR) 밖 고치기를 막는지. 실제 훅 실행 그대로."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.log = Path(self.tmp.name) / "harness.log"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def hook(self, tool, path, key="file_path"):
+        rc, out, err = run_hook("guard.py", file_tool(tool, str(path), key), self.log)
+        self.assertEqual(rc, 0, err)
+        return out
+
+    def test_block_other_worktrees(self):
+        cases = [
+            ("Write", ROOT.parent / "podcast-dev-mcp" / "mcp_server" / "x.py"),
+            ("Edit", ROOT.parent / "podcast-dev-harness" / "CLAUDE.md"),
+            ("MultiEdit", str(ROOT.parent / "podcast-dev-mcp" / "a.py").upper()),
+            ("Edit", ROOT / "tests" / ".." / ".." / "podcast-dev-mcp" / "search.py"),   # .. 로 빠져나가기
+            ("Edit", "..\\podcast-dev-harness\\.claude\\hooks\\guard.py"),          # 상대 경로
+            ("Write", "C:/Users/PC/other/file.txt"),
+        ]
+        if ROOT.name != "podcast-dev":
+            cases.append(("Edit", ROOT.parent / "podcast-dev" / "search.py"))         # worktree 에서 원래 폴더
+        for tool, path in cases:
+            with self.subTest(tool=tool, path=str(path)):
+                out = self.hook(tool, path)
+                self.assertIsNotNone(out, "막아야 함")
+                self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+                self.assertIn("작업 폴더", out["hookSpecificOutput"]["permissionDecisionReason"])
+        out = self.hook("NotebookEdit", ROOT.parent / "podcast-dev-mcp" / "n.ipynb", key="notebook_path")
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertIn("| 막음 | 폴더밖 | Write |", self.log.read_text(encoding="utf-8"))
+
+    def test_same_prefix_folder_is_outside(self):
+        # C:\...\podcast-dev-mcp 는 C:\...\podcast-dev 로 시작하지만 안쪽이 아니다
+        out = self.hook("Write", str(ROOT) + "-mcp\\x.py")
+        self.assertIsNotNone(out)
+
+    def test_allow_inside_and_scratch(self):
+        cases = [
+            ("Write", ROOT / "tests" / "new_file.py"),
+            ("Edit", str(ROOT / "search.py").upper()),          # 대소문자만 다름
+            ("Edit", str(ROOT / "search.py").replace("\\", "/")),
+            ("Write", "tests/x.py"),                             # 상대 경로(cwd = ROOT)
+            ("Write", Path(tempfile.gettempdir()) / "claude" / "scratch" / "a.py"),
+            ("Write", Path.home() / ".claude" / "projects" / "x" / "memory" / "m.md"),
+            ("Read", ROOT.parent / "podcast-dev-mcp" / "search.py"),    # 읽기는 막지 않는다
+            ("Grep", ROOT.parent / "podcast-dev-mcp"),
+        ]
+        for tool, path in cases:
+            with self.subTest(tool=tool, path=str(path)):
+                key = "path" if tool == "Grep" else "file_path"
+                self.assertIsNone(self.hook(tool, path, key))
+        self.assertFalse(self.log.exists())
+
+
+class SessionInfoTests(unittest.TestCase):
+    """창 열 때 폴더·브랜치·역할·시험 DB 한 줄과 경고."""
+
+    ROLES = session_info.parse_roles((ROOT / "PARALLEL.md").read_text(encoding="utf-8"))
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.log = Path(self.tmp.name) / "harness.log"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_roles_from_parallel_md(self):
+        by_folder = {r["folder"]: r for r in self.ROLES}
+        self.assertEqual(by_folder["podcast-dev"]["branch"], "main")
+        self.assertEqual(by_folder["podcast-dev"]["db"], "podcast_test")
+        self.assertEqual((by_folder["podcast-dev-mcp"]["branch"], by_folder["podcast-dev-mcp"]["db"]),
+                         ("agent-mcp", "podcast_test_mcp"))
+        self.assertEqual((by_folder["podcast-dev-harness"]["branch"], by_folder["podcast-dev-harness"]["db"]),
+                         ("agent-harness", "podcast_test_harness"))
+        self.assertEqual(by_folder["podcast-dev-harness"]["job"], "하네스 보강")
+
+    def check(self, folder, branch, env_db=None, local_db=None, worktree=True):
+        return session_info.check(Path("C:/Users/PC") / folder, branch, env_db, local_db, self.ROLES, worktree)
+
+    def test_right_places_have_no_warning(self):
+        self.assertEqual(self.check("podcast-dev", "main", worktree=False)[2], [])
+        role, db, warns = self.check("podcast-dev-mcp", "agent-mcp", local_db="podcast_test_mcp")
+        self.assertEqual((db, warns), ("podcast_test_mcp", []))
+        self.assertIn("에이전트 1", role)
+        role, db, warns = self.check("podcast-dev-harness", "agent-harness", "podcast_test_harness",
+                                     "podcast_test_harness")
+        self.assertEqual(warns, [])
+        self.assertIn("하네스", role)
+
+    def test_wrong_places_warn(self):
+        _, _, w = self.check("podcast-dev-mcp", "agent-harness", local_db="podcast_test_mcp")
+        self.assertTrue(any("다른 사람 자리" in x for x in w), w)
+        _, _, w = self.check("podcast-dev-mcp", "agent-mcp", local_db="podcast_test_harness")
+        self.assertTrue(any("podcast_test_mcp" in x for x in w), w)
+        _, _, w = self.check("podcast-dev-mcp", "agent-mcp", env_db="podcast_test_harness",
+                             local_db="podcast_test_mcp")
+        self.assertTrue(any("둘이다" in x for x in w), w)
+        role, db, w = self.check("podcast-dev-wrong", "demo-wrong")
+        self.assertEqual((role, db), ("모름", None))
+        self.assertEqual(len(w), 3, w)     # 폴더 모름, 브랜치 모름, 시험 DB 없음
+        _, _, w = self.check("podcast-dev", "agent-mcp", worktree=False)
+        self.assertTrue(any("다른 사람 자리" in x for x in w), w)
+
+    def run_session(self, project_dir, extra_env=None):
+        env = dict(os.environ, HARNESS_LOG=str(self.log), CLAUDE_PROJECT_DIR=str(project_dir),
+                   PYTHONIOENCODING="utf-8", PODCAST_TEST_DB="", **(extra_env or {}))
+        event = json.dumps({"hook_event_name": "SessionStart", "source": "startup", "cwd": str(project_dir)})
+        r = subprocess.run([PY, str(HOOKS / "session_info.py")], input=event.encode("utf-8"), capture_output=True,
+                           env=env, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr.decode("utf-8"))
+        return json.loads(r.stdout.decode("utf-8"))
+
+    def test_hook_one_line_here(self):
+        out = self.run_session(ROOT)
+        msg = out["systemMessage"]
+        self.assertTrue(msg.startswith(f"[하네스] 폴더 {ROOT} | 브랜치 "), msg)
+        self.assertIn("| 역할 ", msg)
+        self.assertIn("| 시험 DB ", msg)
+        self.assertEqual(out["hookSpecificOutput"]["hookEventName"], "SessionStart")
+        self.assertIn("| 창 | startup |", self.log.read_text(encoding="utf-8"))
+
+    def test_hook_warns_big_in_wrong_folder(self):
+        wrong = Path(self.tmp.name) / "podcast-dev-wrong"
+        wrong.mkdir()
+        (wrong / "PARALLEL.md").write_text((ROOT / "PARALLEL.md").read_text(encoding="utf-8"), encoding="utf-8")
+        (wrong / ".git").write_text("gitdir: nowhere\n", encoding="utf-8")   # worktree 꼴
+        out = self.run_session(wrong)
+        msg = out["systemMessage"]
+        self.assertIn("!!! 경고", msg)
+        self.assertIn("PARALLEL.md 에 없는 폴더", msg)
+        self.assertIn("시험 DB 가 정해지지 않았다", msg)
+        self.assertIn("!!! 경고", out["hookSpecificOutput"]["additionalContext"])   # Claude 도 본다
+        log = self.log.read_text(encoding="utf-8")
+        self.assertIn("| 경고 | 창 |", log)
 
 
 if __name__ == "__main__":

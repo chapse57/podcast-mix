@@ -18,8 +18,11 @@
 ## 하네스 (부탁이 아니라 강제)
 `.claude/settings.json`의 hooks(Claude Code가 도구 실행 전·끝낼 때 자동으로 돌리는 스크립트, `.claude/hooks/`)가 위 규칙을 지킨다.
 - `guard.py`(도구 실행 전): 비밀번호 파일을 Read·Grep·Edit·셸 명령으로 여는 것, `podcast` DB에 ALTER·CREATE·DROP·TRUNCATE, `migrate_*.py` 실행, ssh·scp, `docker compose down -v`를 막는다. 시험 DB(`podcast_test*`)는 `-d podcast_test_...`, `--db podcast_test_...`로 밝히면 허용
+- `guard.py`는 파일 고치기(Edit·Write)가 지금 작업 폴더(worktree) 밖을 향하는 것도 막는다. 예외는 임시 폴더(scratchpad)와 `~/.claude/projects`(기억)
+- `session_info.py`(창이 열릴 때): 폴더·브랜치·역할(`PARALLEL.md` 표)·시험 DB 를 한 줄로 보여 주고, 서로 안 맞으면 크게 경고한다
+- 시험 DB 잠금(`tests/dblock.py`): 시험은 시험 DB·그 이름의 덤프 파일에 손대기 전에 그 DB 이름으로 잠근다. 다른 시험이 쓰고 있으면 지우지 않고 기다리고, `PODCAST_TEST_LOCK_WAIT`초(기본 600)가 지나면 누가(폴더, pid, 시작 시각) 쓰는지 말하고 멈춘다. 잠금은 DB 연결이라 시험이 죽으면 저절로 풀린다
 - `stop_tests.py`(끝낼 때): 빠른 시험 묶음을 돌리고 실패하면 끝내지 못하게 한다. 바뀐 파일이 없으면 생략. 전체 시험은 `HARNESS_TESTS=full`. 시험 DB 는 전용 `podcast_test_stop`(worktree 는 자기 시험 DB 이름 + `_stop`)
-- 막힌 것·시험 결과는 `.claude/harness.log`에 한 줄씩(git 제외, 비밀번호 값은 가림)
+- 막힌 것·시험 결과·잠금 대기·창 경고는 `.claude/harness.log`에 한 줄씩(git 제외, 비밀번호 값은 가림)
 - 막혔다고 다른 방법(스크립트, 다른 셸)으로 돌아가지 않는다. 필요하면 진우에게 보고한다
 
 ## 완료 기준

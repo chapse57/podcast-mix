@@ -3,6 +3,7 @@
 가짜 덤프는 PC `podcast` DB에서 뜬다(읽기만). 복원·쓰기는 시험 DB(기본 `podcast_test`)에서만 한다.
 시험 DB 이름은 환경 변수 PODCAST_TEST_DB 로 바꿀 수 있다(병렬 작업용, PARALLEL.md).
 덤프 파일 이름 앞에는 시험 DB 이름을 붙여, 같은 dump 폴더를 써도 서로 겹치지 않게 한다.
+시험 DB 에 손대기 전에 그 이름으로 잠금을 건다(tests/dblock.py). 다른 시험이 쓰고 있으면 지우지 않고 기다린다.
 """
 
 import hashlib
@@ -16,6 +17,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 import sync_from_server as s  # noqa: E402
+from tests import dblock  # noqa: E402
 
 CONTAINER = "podcast-dev-db"
 SOURCE_DB = "podcast"      # 가짜 덤프를 뜨는 곳 (읽기만)
@@ -63,6 +65,8 @@ def check_container():
 
 def make_src_dump(path):
     """PC podcast DB에서 가짜 덤프를 뜬다. 바이너리라 파이프 대신 바이트로 받아 파일에 쓴다. 바이트를 돌려준다."""
+    # 덤프 파일 이름도 시험 DB 이름을 따르니, 같은 DB 를 쓰는 다른 시험의 덤프를 덮어쓰거나 지우지 않게 여기서부터 잠근다
+    dblock.acquire(TEST_DB)
     r = subprocess.run(["docker", "exec", CONTAINER, "pg_dump", "-U", "podcast", "-d", SOURCE_DB, "-Fc"],
                        capture_output=True, check=True)
     path.write_bytes(r.stdout)
@@ -70,6 +74,7 @@ def make_src_dump(path):
 
 
 def write_test_conf(path):
+    dblock.acquire(TEST_DB)   # 이 설정으로 시험 DB 에 쓰기 전에 잠금
     path.write_text(
         "[server]\nhost = fake@example.invalid\nkey = none\ncompose_file = /x/compose.yaml\n"
         f"[pc]\ncontainer = {CONTAINER}\ndb_user = podcast\ndb_name = {TEST_DB}\ndump_dir = {DUMP_DIR}\n",
@@ -82,6 +87,7 @@ def write_test_conf(path):
 def reset_test_db(cfg, src_dump):
     """시험 DB 를 새로 만들고 가짜 덤프의 public 을 넣는다."""
     assert cfg.db_name == TEST_DB
+    dblock.acquire(TEST_DB)   # 다른 시험이 이 DB 를 쓰고 있으면 지우지 않고 기다린다
     docker_psql(f"select pg_terminate_backend(pid) from pg_stat_activity where datname = '{TEST_DB}';"
                 f"drop database if exists {TEST_DB};", "postgres")
     docker_psql(f"create database {TEST_DB} owner podcast;", "postgres")

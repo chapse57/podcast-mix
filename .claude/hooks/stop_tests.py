@@ -8,6 +8,8 @@
 - 결과는 harness.log 에 한 줄씩
 - 시험 DB 는 전용(podcast_test_stop). Claude 가 백그라운드로 돌리는 전체 시험과 겹쳐 깨지지 않게.
   전체 시험을 손으로 돌릴 때는 PODCAST_TEST_DB=podcast_test_full
+- 시험 DB 잠금(tests/dblock.py)을 다른 시험과 똑같이 따른다. 다른 시험이 같은 DB 를 쓰고 있어
+  기다리다 멈췄으면 '코드 실패'가 아니라 '잠금 때문에 시험 못 함'으로 알리고 끝내기를 막는다
 """
 
 import hashlib
@@ -24,6 +26,7 @@ import harness_common as hc  # noqa: E402
 
 # 빠른 시험 묶음: 모델을 띄우지 않는 것. 전체는 HARNESS_TESTS=full
 FAST_TESTS = [
+    "tests.test_dblock",
     "tests.test_hooks",
     "tests.test_pgtest",
     "tests.test_remote_script",
@@ -32,6 +35,7 @@ FAST_TESTS = [
 EXCLUDE_FROM_FINGERPRINT = ["parallel-log"]   # 진행 기록은 시험과 상관없다
 TIMEOUT = int(os.environ.get("HARNESS_TEST_TIMEOUT", "1500"))
 MAX_BLOCKS = int(os.environ.get("HARNESS_MAX_BLOCKS", "3"))
+LOCK_MARK = "[시험DB잠금]"   # tests/dblock.py MARK 와 같아야 한다
 
 
 def python_exe():
@@ -83,6 +87,15 @@ def run_tests(modules):
     return rc, out, time.monotonic() - start
 
 
+def lock_reason(out):
+    """잠금 때문에 멈췄으면 그 줄(누가 쓰고 있는지)을, 아니면 None."""
+    lines = [ln.strip() for ln in out.splitlines() if LOCK_MARK in ln and "멈춤" in ln]
+    if not lines:
+        return None
+    line = lines[-1]
+    return line[line.index(LOCK_MARK):]
+
+
 def summary(out):
     ran = re.findall(r"Ran (\d+) tests? in", out)
     tail = [ln for ln in out.strip().splitlines() if ln.strip()][-1:] or ["(출력 없음)"]
@@ -115,6 +128,7 @@ def main():
 
     n = blocks.get(session, 0) + 1
     tail = "\n".join(out.strip().splitlines()[-40:])
+    locked = lock_reason(out)
     if n > MAX_BLOCKS:
         blocks.pop(session, None)
         hc.save_state(state)
@@ -124,6 +138,16 @@ def main():
         return 0
     blocks[session] = n
     hc.save_state(state)
+    if locked:
+        hc.log("시험", "잠금·막음", name, locked, f"{n}/{MAX_BLOCKS}번째")
+        hc.emit({
+            "decision": "block",
+            "reason": (f"[하네스] 시험 못 함 — 다른 시험이 시험 DB 를 쓰고 있다({n}/{MAX_BLOCKS}번째로 막음). "
+                       f"코드 실패가 아니다. DB 를 지우지 않았다. 그 시험이 끝난 뒤 다시 끝내거나, 진우에게 보고하라.\n"
+                       f"{locked}"),
+            "systemMessage": f"[하네스] 시험 DB 잠금으로 시험 못 함 — 끝내기 막음: {locked}",
+        })
+        return 0
     hc.log("시험", "실패·막음", name, summary(out), f"{n}/{MAX_BLOCKS}번째")
     hc.emit({
         "decision": "block",

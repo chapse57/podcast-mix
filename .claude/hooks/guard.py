@@ -7,13 +7,17 @@
    (dropdb·createdb·pg_restore 포함)를 podcast DB 에 보내는 것. 시험 DB(podcast_test*)는 허용
 3. migrate_*.py 실행. --db podcast_test* 로 시험 DB 를 가리킬 때만 허용
 4. ssh·scp 서버 접속(PowerShell 포함), docker compose down -v
+5. 파일 고치기(Edit·MultiEdit·Write·NotebookEdit)가 지금 작업 폴더(CLAUDE_PROJECT_DIR, worktree) 밖을 향하는 것.
+   다른 worktree·원래 폴더를 고치지 못하게. 예외: 임시 폴더(scratchpad)와 ~/.claude/projects(기억 파일)
 
 막으면 Claude 에게 이유를, 진우 화면에 systemMessage 를, harness.log 에 한 줄을 남긴다.
 이 스크립트가 오류로 죽어도 막는다(fail-closed).
 """
 
+import os
 import re
 import sys
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -143,6 +147,41 @@ def check_other(cmd):
     return None, None
 
 
+# ---- 5. 작업 폴더 밖 고치기 ----------------------------------------------------
+EDIT_TOOLS = {"Edit", "MultiEdit", "Write", "NotebookEdit"}
+
+
+def _norm(path):
+    return os.path.normcase(os.path.abspath(os.path.expandvars(os.path.expanduser(str(path)))))
+
+
+def _inside(path, folder):
+    path, folder = _norm(path), _norm(folder)
+    return path == folder or path.startswith(folder.rstrip("\\/") + os.sep)
+
+
+def allowed_write_dirs():
+    """작업 폴더 밖이어도 써도 되는 곳: 임시 폴더, Claude 기억 폴더. HARNESS_EXTRA_WRITE_DIRS(; 구분)로 더할 수 있다."""
+    dirs = [tempfile.gettempdir(), Path.home() / ".claude" / "projects"]
+    dirs += [d for d in os.environ.get("HARNESS_EXTRA_WRITE_DIRS", "").split(";") if d.strip()]
+    return dirs
+
+
+def check_outside(tool, tool_input, cwd=None):
+    if tool not in EDIT_TOOLS:
+        return None
+    raw = str(tool_input.get("file_path") or tool_input.get("notebook_path") or "").strip()
+    if not raw:
+        return None
+    path = Path(raw)
+    if not path.is_absolute():
+        path = Path(cwd or hc.ROOT) / path
+    if _inside(path, hc.ROOT) or any(_inside(path, d) for d in allowed_write_dirs()):
+        return None
+    return (f"작업 폴더 {hc.ROOT} 밖의 파일({path})은 고치지 않는다. 다른 worktree·원래 폴더는 그 창(그 역할)의 몫이다. "
+            "필요하면 멈추고 진우에게 보고한다 (PARALLEL.md 공통 규칙 1·2)")
+
+
 # ---- 판정 -------------------------------------------------------------------
 def decide(event):
     tool = event.get("tool_name", "")
@@ -154,6 +193,8 @@ def decide(event):
         kind = "DB구조"
     if not reason and tool in SHELL_TOOLS:
         kind, reason = check_other(tool_input.get("command", ""))
+    if not reason and tool in EDIT_TOOLS:
+        kind, reason = "폴더밖", check_outside(tool, tool_input, event.get("cwd"))
     if not reason:
         return None
     what = tool_input.get("command") or tool_input.get("file_path") or tool_input.get("path") or ""
