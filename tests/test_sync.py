@@ -1,6 +1,6 @@
 """sync_from_server.py 시험. 실제 서버 대신 가짜 원격 출력과 가짜 덤프를 쓴다.
 
-가짜 덤프는 PC `podcast` DB에서 뜬다(읽기만). 복원은 같은 컨테이너의 `podcast_test` DB에만 한다.
+가짜 덤프는 PC `podcast` DB에서 뜬다(읽기만). 복원은 같은 컨테이너의 시험 DB(기본 `podcast_test`)에만 한다.
 """
 
 import contextlib
@@ -12,11 +12,11 @@ import unittest
 from pathlib import Path
 
 from tests.pgtest import (DUMP_DIR, SOURCE_DB, TEST_DB, FakeServer, check_container, counts_of,
-                          docker_psql, fake_output, make_src_dump, md5_of, reset_test_db, s,
+                          docker_psql, dump_name, fake_output, make_src_dump, md5_of, reset_test_db, s,
                           write_test_conf)
 
-SRC_DUMP = DUMP_DIR / "test-src.dump"
-BROKEN_DUMP = DUMP_DIR / "test-broken.dump"
+SRC_DUMP = DUMP_DIR / dump_name("test-src.dump")
+BROKEN_DUMP = DUMP_DIR / dump_name("test-broken.dump")
 EDITED_TABLE = "show_snapshots"  # 바탕 상태에서 몇 줄 지워 서버와 다르게 만들 표
 
 
@@ -45,7 +45,7 @@ class SyncTests(unittest.TestCase):
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
-        for p in DUMP_DIR.glob("test-sync-*.dump"):
+        for p in DUMP_DIR.glob(dump_name("test-sync-*.dump")):
             p.unlink()
 
     # ---------- 바탕 상태 ----------
@@ -79,7 +79,7 @@ class SyncTests(unittest.TestCase):
         out = buf.getvalue()
         return rc, out.rstrip("\n").splitlines()[-1], out
 
-    def normal_server(self, name="test-sync-ok.dump"):
+    def normal_server(self, name=dump_name("test-sync-ok.dump")):
         return FakeServer.normal(name, SRC_DUMP, self.server_counts)
 
     def assert_unchanged(self):
@@ -99,11 +99,11 @@ class SyncTests(unittest.TestCase):
         snap_id, dump_file, md5, size, counts_json = rows[0]
         self.assertIn(f"snapshot {snap_id}", last)
         self.assertEqual((dump_file, md5, int(size)),
-                         ("test-sync-ok.dump", md5_of(SRC_DUMP), SRC_DUMP.stat().st_size))
+                         (dump_name("test-sync-ok.dump"), md5_of(SRC_DUMP), SRC_DUMP.stat().st_size))
         self.assertEqual(s.json.loads(counts_json), self.server_counts)
 
         # 두 번째 동기화: 기록이 한 줄 더 쌓인다
-        rc, last, out = self.run_main(self.normal_server("test-sync-ok2.dump"))
+        rc, last, out = self.run_main(self.normal_server(dump_name("test-sync-ok2.dump")))
         self.assertEqual(rc, 0, out)
         self.assertEqual(len(self.snapshot_rows()), 2)
 
@@ -144,16 +144,16 @@ class SyncTests(unittest.TestCase):
         self.assert_unchanged()
 
     def test_3_md5_mismatch(self):
-        fake = FakeServer(0, fake_output("test-sync-md5.dump", SRC_DUMP.stat().st_size, "0" * 32,
+        fake = FakeServer(0, fake_output(dump_name("test-sync-md5.dump"), SRC_DUMP.stat().st_size, "0" * 32,
                                          self.server_counts), SRC_DUMP)
         rc, last, out = self.run_main(fake)
         self.assertEqual(rc, 1)
         self.assertRegex(last, r"^== 실패: md5가 다름")
-        self.assertFalse((DUMP_DIR / "test-sync-md5.dump").exists(), "틀린 파일이 남아 있음")
+        self.assertFalse((DUMP_DIR / dump_name("test-sync-md5.dump")).exists(), "틀린 파일이 남아 있음")
         self.assert_unchanged()
 
     def test_3_size_mismatch(self):
-        fake = FakeServer(0, fake_output("test-sync-size.dump", SRC_DUMP.stat().st_size + 1, md5_of(SRC_DUMP),
+        fake = FakeServer(0, fake_output(dump_name("test-sync-size.dump"), SRC_DUMP.stat().st_size + 1, md5_of(SRC_DUMP),
                                          self.server_counts), SRC_DUMP)
         rc, last, out = self.run_main(fake)
         self.assertEqual(rc, 1)
@@ -162,7 +162,7 @@ class SyncTests(unittest.TestCase):
 
     def test_4_restore_fails_midway(self):
         # 파일 검증은 통과하지만(서버도 같은 깨진 파일) 데이터 중간에서 끊긴 덤프
-        fake = FakeServer(0, fake_output("test-sync-broken.dump", BROKEN_DUMP.stat().st_size, md5_of(BROKEN_DUMP),
+        fake = FakeServer(0, fake_output(dump_name("test-sync-broken.dump"), BROKEN_DUMP.stat().st_size, md5_of(BROKEN_DUMP),
                                          self.server_counts), BROKEN_DUMP)
         rc, last, out = self.run_main(fake)
         self.assertEqual(rc, 1)

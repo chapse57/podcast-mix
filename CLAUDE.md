@@ -12,7 +12,7 @@
 - `.env`, `reader.env`를 읽거나 내용을 출력하지 않는다
 - `%APPDATA%\postgresql\pgpass.conf`를 읽거나 출력하지 않는다
 - 실제 서버에 ssh·scp로 접속하지 않는다. 서버 쪽은 가짜로 시험한다. 실제 실행은 진우가 한다
-- DB `podcast`를 시험으로 덮어쓰지 않는다. 시험은 같은 컨테이너의 `podcast_test` DB에서 한다
+- DB `podcast`를 시험으로 덮어쓰지 않는다. 시험은 같은 컨테이너의 `podcast_test` DB에서 한다. 병렬 작업 때는 환경 변수 `PODCAST_TEST_DB`로 자기 시험 DB를 쓴다(`PARALLEL.md`)
 - `docker compose down -v` 금지(데이터 삭제)
 
 ## 완료 기준

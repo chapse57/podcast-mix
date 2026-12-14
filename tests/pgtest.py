@@ -1,9 +1,13 @@
-"""시험 공용 도구: podcast_test DB 준비, 가짜 덤프, 가짜 서버.
+"""시험 공용 도구: 시험 DB 준비, 가짜 덤프, 가짜 서버.
 
-가짜 덤프는 PC `podcast` DB에서 뜬다(읽기만). 복원·쓰기는 `podcast_test` 에서만 한다.
+가짜 덤프는 PC `podcast` DB에서 뜬다(읽기만). 복원·쓰기는 시험 DB(기본 `podcast_test`)에서만 한다.
+시험 DB 이름은 환경 변수 PODCAST_TEST_DB 로 바꿀 수 있다(병렬 작업용, PARALLEL.md).
+덤프 파일 이름 앞에는 시험 DB 이름을 붙여, 같은 dump 폴더를 써도 서로 겹치지 않게 한다.
 """
 
 import hashlib
+import os
+import re
 import shutil
 import subprocess
 import sys
@@ -15,8 +19,20 @@ import sync_from_server as s  # noqa: E402
 
 CONTAINER = "podcast-dev-db"
 SOURCE_DB = "podcast"      # 가짜 덤프를 뜨는 곳 (읽기만)
-TEST_DB = "podcast_test"   # 복원 시험은 여기서만
-DUMP_DIR = ROOT / "dump"
+DEFAULT_TEST_DB = "podcast_test"
+TEST_DB = os.environ.get("PODCAST_TEST_DB", "").strip() or DEFAULT_TEST_DB   # 복원 시험은 여기서만
+# podcast 를 덮어쓰지 않게: podcast_test 또는 podcast_test_<소문자·숫자·_> 만 받는다
+if not re.fullmatch(r"podcast_test(_[a-z0-9_]+)?", TEST_DB) or TEST_DB == SOURCE_DB:
+    raise RuntimeError(f"PODCAST_TEST_DB 이름이 이상함: {TEST_DB!r} (podcast_test 또는 podcast_test_xxx)")
+# git worktree 에서는 .git 이 파일이다. 거기서 기본값을 쓰면 원래 폴더 시험과 같은 DB 를 덮어쓰게 되니 막는다
+if (ROOT / ".git").is_file() and TEST_DB == DEFAULT_TEST_DB:
+    raise RuntimeError("worktree 에서는 PODCAST_TEST_DB 를 자기 시험 DB 로 정해야 함 (PARALLEL.md)")
+DUMP_DIR = ROOT / "dump"   # 컨테이너가 /dump 로 보는 폴더. worktree 에서는 원래 폴더 dump 로 잇는다
+
+
+def dump_name(name):
+    """시험 덤프 파일 이름. 시험 DB 마다 앞머리가 달라 병렬로 돌려도 안 겹친다(glob 무늬에도 쓴다)."""
+    return f"{TEST_DB}-{name}"
 
 
 def docker_psql(sql, db, user="podcast"):
@@ -64,7 +80,7 @@ def write_test_conf(path):
 
 
 def reset_test_db(cfg, src_dump):
-    """podcast_test 를 새로 만들고 가짜 덤프의 public 을 넣는다."""
+    """시험 DB 를 새로 만들고 가짜 덤프의 public 을 넣는다."""
     assert cfg.db_name == TEST_DB
     docker_psql(f"select pg_terminate_backend(pid) from pg_stat_activity where datname = '{TEST_DB}';"
                 f"drop database if exists {TEST_DB};", "postgres")
@@ -76,7 +92,7 @@ def reset_test_db(cfg, src_dump):
 
 
 def fresh_mix_db(conf_path, src_dump, server_counts, sync_name):
-    """podcast_test 를 새로 만들고 가짜 동기화(snapshot 1) + mix 스키마까지. psycopg 연결을 돌려준다."""
+    """시험 DB 를 새로 만들고 가짜 동기화(snapshot 1) + mix 스키마까지. psycopg 연결을 돌려준다."""
     import contextlib
     import io
 

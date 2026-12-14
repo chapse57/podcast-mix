@@ -1,4 +1,4 @@
-"""임베딩 저장 시험. DB 시험은 podcast_test 에서, 벡터는 가짜(길이만 맞춘 결정적 숫자)로 한다.
+"""임베딩 저장 시험. DB 시험은 시험 DB(기본 podcast_test)에서, 벡터는 가짜(길이만 맞춘 결정적 숫자)로 한다.
 실제 모델은 RealModelTests 에서 모양(벡터 길이)만 확인한다.
 """
 
@@ -14,13 +14,13 @@ import unittest
 from pathlib import Path
 
 from tests.pgtest import (DUMP_DIR, SOURCE_DB, TEST_DB, FakeServer, check_container, counts_of,
-                          docker_psql, make_src_dump, reset_test_db, s, write_test_conf)
+                          docker_psql, dump_name, make_src_dump, reset_test_db, s, write_test_conf)
 
 import embedding  # noqa: E402  (tests.pgtest 가 sys.path 에 폴더를 넣는다)
 import mixdb  # noqa: E402
 from embedding import MODELS  # noqa: E402
 
-SRC_DUMP = DUMP_DIR / "test-embed-src.dump"
+SRC_DUMP = DUMP_DIR / dump_name("test-embed-src.dump")
 N = 200
 SEED = 42
 
@@ -55,7 +55,7 @@ class EmbedDbTests(unittest.TestCase):
         self.conf = self.tmp / "sync.conf"
         self.cfg = write_test_conf(self.conf)
         reset_test_db(self.cfg, SRC_DUMP)
-        self.assertEqual(self.sync("test-embed-1.dump"), 0)  # snapshot 1
+        self.assertEqual(self.sync(dump_name("test-embed-1.dump")), 0)  # snapshot 1
         self.conn = mixdb.connect(TEST_DB)
         self.assertEqual(self.conn.info.dbname, TEST_DB)
         mixdb.ensure_schema(self.conn)
@@ -67,7 +67,7 @@ class EmbedDbTests(unittest.TestCase):
     def tearDown(self):
         self.conn.close()
         shutil.rmtree(self.tmp, ignore_errors=True)
-        for p in DUMP_DIR.glob("test-embed-*.dump"):
+        for p in DUMP_DIR.glob(dump_name("test-embed-*.dump")):
             if p != SRC_DUMP:
                 p.unlink()
 
@@ -146,7 +146,7 @@ class EmbedDbTests(unittest.TestCase):
         before = {t: self.table_digest(t) for t in tables}
         self.conn.close()  # 닫아도 남아야 함(커밋 확인). 복원 중에 열린 연결도 없앤다
 
-        self.assertEqual(self.sync("test-embed-2.dump"), 0)
+        self.assertEqual(self.sync(dump_name("test-embed-2.dump")), 0)
 
         self.conn = mixdb.connect(TEST_DB)
         self.assertEqual(self.q("select count(*) from mix.snapshots"), 2)

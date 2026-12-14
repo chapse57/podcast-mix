@@ -5,7 +5,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from tests.pgtest import DUMP_DIR, SOURCE_DB, check_container, counts_of, fresh_mix_db, make_src_dump
+from tests.pgtest import (DUMP_DIR, SOURCE_DB, check_container, counts_of, dump_name, fresh_mix_db,
+                          make_src_dump)
 from tests.test_embed import fake_encoder
 
 import embed_all  # noqa: E402
@@ -15,7 +16,7 @@ import mixdb  # noqa: E402
 import textfilter  # noqa: E402
 from embedding import MODELS  # noqa: E402
 
-SRC_DUMP = DUMP_DIR / "test-eval-src.dump"
+SRC_DUMP = DUMP_DIR / dump_name("test-eval-src.dump")
 E5 = MODELS["e5-small"]
 RUBRIC = ev.load_rubric()
 Q1, Q2, Q3 = (RUBRIC.get(n).ko for n in (1, 2, 3))
@@ -180,7 +181,7 @@ class DbCase(unittest.TestCase):
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
-        self.conn = fresh_mix_db(self.tmp / "sync.conf", SRC_DUMP, self.server_counts, "test-eval-1.dump")
+        self.conn = fresh_mix_db(self.tmp / "sync.conf", SRC_DUMP, self.server_counts, dump_name("test-eval-1.dump"))
         self.ids = mixdb.sample_episode_ids(self.conn, 50, 7)
         mixdb.embed_episodes(self.conn, E5, fake_encoder(E5.dim), self.ids, mixdb.latest_snapshot_id(self.conn))
         self.encode = fake_encoder(E5.dim, salt="질문")
@@ -188,7 +189,7 @@ class DbCase(unittest.TestCase):
     def tearDown(self):
         self.conn.close()
         shutil.rmtree(self.tmp, ignore_errors=True)
-        for p in DUMP_DIR.glob("test-eval-*.dump"):
+        for p in DUMP_DIR.glob(dump_name("test-eval-*.dump")):
             if p != SRC_DUMP:
                 p.unlink()
 
