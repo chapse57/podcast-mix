@@ -159,7 +159,7 @@ def already_saved(conn, spec, question_no, episode_ids):
     for (got,) in conn.execute(
             """select array_agg(array[rank::bigint, episode_id] order by rank) from mix.eval_runs
                where query_mode = %s and model = %s and question_no = %s group by run_id""",
-            (APP, spec.hf_name, question_no)):
+            (APP, spec.name, question_no)):
         if [list(x) for x in got] == want:
             return True
     return False

@@ -4,6 +4,9 @@
      상위 5개 점수·판정·0점 수·2점 수. 옛 판 거르기(v1) 칸은 숨긴다.
      Claude 앱(MCP) 답을 app_answers.py --measured 로 넣었으면 같은 모델(e5) 칸들 바로 옆에 '앱' 칸
      (앱이 보여 준 순서, 못 찾은 답은 빠짐, 측정용 아닌 앱 답은 안 씀).
+칸마다 '채널최대 N' = 상위 5개 중 한 채널이 차지한 최대 개수.
+쇼 정보 비교(e5_show 실행이 있으면): e5 en 거름v2 / e5_show en 거름v2 / e5_show en 거름v2(short 끔) 세 칸과,
+short 끔 칸에서 거름v2 였으면 빠졌을 에피소드(점수 뒤 ^) 표.
 --all: 옛 판 칸까지, 그리고 실행별 목록, e5 거르기로 상위 5에서 빠진 에피소드 표.
 점수는 진우 판정이 먼저고, 진우 판정이 없는 자리는 claude 판정으로 채우고 * 를 붙인다.
 --judge claude 면 claude 판정을 먼저 쓴다(모델끼리 같은 판정자로 비교할 때).
@@ -18,7 +21,8 @@ import sys
 import mixdb
 import textfilter
 from embedding import MODELS
-from evaluation import APP, CIRCLED, CLAUDE, JINWOO, PASS, compare_table, dropped_by_filter, report_rows
+from evaluation import (APP, CIRCLED, CLAUDE, JINWOO, PASS, column_mode, compare_table, dropped_by_filter,
+                        report_rows)
 
 
 def cell(text):
@@ -26,9 +30,12 @@ def cell(text):
     return str(text).replace("|", "\\|")
 
 
-def fmt_scores(scores, judges=None):
+def fmt_scores(scores, judges=None, marks=None):
+    """점수 목록. claude 판정은 *, marks(같은 길이의 참/거짓)가 참인 자리는 ^."""
     judges = judges or [None] * len(scores)
-    return " ".join("?" if s is None else f"{s}*" if j == CLAUDE else str(s) for s, j in zip(scores, judges))
+    marks = marks or [False] * len(scores)
+    return " ".join(("?" if s is None else f"{s}*" if j == CLAUDE else str(s)) + ("^" if m else "")
+                    for s, j, m in zip(scores, judges, marks))
 
 
 def short(model):
@@ -47,6 +54,11 @@ def col_name(col):
     return f"{short(model)} {mode}{fv}"
 
 
+def fmt_cell(x, marks=None):
+    return (f"{fmt_scores(x['scores'], x['judges'], marks)} · {x['verdict']} · 0점 {x['zeros']} · 2점 {x['twos']}"
+            f" · 채널최대 {x.get('channel_max', '?')}")
+
+
 def print_summary(table, show_old=False):
     cols = [c for c in table if show_old or c[2] is None or c[2] >= textfilter.VERSION]
     cols.sort(key=lambda c: (c[0], c[1] == APP, c[2] or 0, MODE_ORDER.get(c[1], 9)))  # 모델 → (앱은 그 모델 칸 끝) → 거르기 판 → ko·en
@@ -58,8 +70,7 @@ def print_summary(table, show_old=False):
         cells = []
         for c in cols:
             x = table[c].get(no)
-            cells.append("—" if x is None else
-                         f"{fmt_scores(x['scores'], x['judges'])} · {x['verdict']} · 0점 {x['zeros']} · 2점 {x['twos']}")
+            cells.append("—" if x is None else fmt_cell(x))
         print(f"| {CIRCLED[no - 1]} | " + " | ".join(cells) + " |")
     totals = []
     for c in cols:
@@ -70,6 +81,50 @@ def print_summary(table, show_old=False):
     print("| 합계 | " + " | ".join(totals) + " |")
 
 
+SHOW_COMPARE = [("지금: e5 en 거름v2", "e5-small", "en"),
+                ("새1: e5_show en 거름v2", "e5_show", "en"),
+                ("새2: e5_show en 거름v2(short 끔)", "e5_show", column_mode("en", "short"))]
+
+
+def print_show_compare(conn, table):
+    """쇼 정보(e5_show) 전후 비교 세 칸. 새2 에서 거름v2 였으면 빠졌을 에피소드는 ^ 와 따로 표."""
+    cols = [(label, (MODELS[key].name, mode, textfilter.VERSION)) for label, key, mode in SHOW_COMPARE]
+    if not any(c in table for _, c in cols[1:]):
+        return
+    full = textfilter.excluded_episodes(conn)          # 거름v2 전부 켰을 때 빠지는 것
+    print()
+    print("## 쇼 정보 비교 (영어 문장, 상위 5, 질문마다 최근 실행. ^ = 거름v2 였으면 빠졌을 에피소드)")
+    print("| 질문 | " + " | ".join(label for label, _ in cols) + " |")
+    print("|---|" + "---|" * len(cols))
+    nos = sorted({no for _, c in cols for no in table.get(c, {})})
+    would_drop = []
+    for no in nos:
+        cells = []
+        for label, c in cols:
+            x = table.get(c, {}).get(no)
+            if x is None:
+                cells.append("—")
+                continue
+            marks = [bool(x.get("filter_skip")) and eid in full for eid in x["episode_ids"]]
+            cells.append(fmt_cell(x, marks))
+            would_drop += [(no, label, rank, eid, full[eid]) for rank, (eid, m)
+                           in enumerate(zip(x["episode_ids"], marks), 1) if m]
+        print(f"| {CIRCLED[no - 1]} | " + " | ".join(cells) + " |")
+    print()
+    print("### 새2 에서 거름v2 였으면 빠졌을 에피소드")
+    if not would_drop:
+        print("없음")
+        return
+    print("| 질문 | 순위 | 채널 | 제목 | 거르기 이유 |")
+    print("|---|---|---|---|---|")
+    for no, _label, rank, eid, reason in would_drop:
+        show, title = conn.execute(
+            """select coalesce(s.title, '(채널 없음)'), e.title from public.episodes e
+               left join public.shows s on s.trackid = e.show_trackid where e.episode_id = %s""", (eid,)).fetchone()
+        reason = {"short": "내용 짧음", "not_en": "영어 아님"}.get(reason, reason)
+        print(f"| {CIRCLED[no - 1]} | {rank} | {cell(show)} | {cell(title)} | {reason} |")
+
+
 def print_runs(rows):
     print()
     print("## 실행별")
@@ -78,7 +133,8 @@ def print_runs(rows):
     for r in rows:
         no = CIRCLED[r["question_no"] - 1] if r["question_no"] else "자유"
         fv = f"v{r['filter_version']}" if r["filter_version"] else ("거름" if r["filtered"] else "")
-        mode = r["mode"] + (" (측정 아님)" if r["mode"] == APP and not r.get("measured") else "")
+        mode = column_mode(r["mode"], r.get("filter_skip")) + (
+            " (측정 아님)" if r["mode"] == APP and not r.get("measured") else "")
         print(f"| {r['ran_at'].astimezone():%m-%d %H:%M} | {short(r['model'])} | {no} | {mode} "
               f"| {fv} | {cell(r['question'])} | {fmt_scores(r['scores'], r['judges'])} "
               f"| {r['verdict']} | {r['unjudged']} |")
@@ -112,10 +168,12 @@ def main(argv=None):
         if not rows:
             print("검색 기록이 없습니다. search.py 부터")
             return 0
-        print_summary(compare_table(rows), show_old=args.all)
+        table = compare_table(rows)
+        print_summary(table, show_old=args.all)
+        print_show_compare(conn, table)
         if args.all:
             print_runs(rows)
-            print_dropped(conn, MODELS["e5-small"].hf_name)
+            print_dropped(conn, MODELS["e5-small"].name)
     return 0
 
 

@@ -96,7 +96,7 @@ class EmbedDbTests(unittest.TestCase):
                 self.assertEqual(self.q(f"select count(*) from mix.{spec.table}"), N)
                 dims = self.conn.execute(f"select distinct mix.vector_dims(embedding) from mix.{spec.table}").fetchall()
                 self.assertEqual(dims, [(spec.dim,)])
-                self.assertEqual(self.q(f"select count(*) from mix.{spec.table} where model <> %s", (spec.hf_name,)), 0)
+                self.assertEqual(self.q(f"select count(*) from mix.{spec.table} where model <> %s", (spec.name,)), 0)
 
     def test_wrong_dim_rejected(self):
         spec = MODELS["e5-small"]

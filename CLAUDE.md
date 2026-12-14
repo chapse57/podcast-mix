@@ -18,12 +18,13 @@
 ## 하네스 (부탁이 아니라 강제)
 `.claude/settings.json`의 hooks(Claude Code가 도구 실행 전·끝낼 때 자동으로 돌리는 스크립트, `.claude/hooks/`)가 위 규칙을 지킨다.
 - `guard.py`(도구 실행 전): 비밀번호 파일을 Read·Grep·Edit·셸 명령으로 여는 것, `podcast` DB에 ALTER·CREATE·DROP·TRUNCATE, `migrate_*.py` 실행, ssh·scp, `docker compose down -v`를 막는다. 시험 DB(`podcast_test*`)는 `-d podcast_test_...`, `--db podcast_test_...`로 밝히면 허용
-- `stop_tests.py`(끝낼 때): 빠른 시험 묶음을 돌리고 실패하면 끝내지 못하게 한다. 바뀐 파일이 없으면 생략. 전체 시험은 `HARNESS_TESTS=full`
+- `stop_tests.py`(끝낼 때): 빠른 시험 묶음을 돌리고 실패하면 끝내지 못하게 한다. 바뀐 파일이 없으면 생략. 전체 시험은 `HARNESS_TESTS=full`. 시험 DB 는 전용 `podcast_test_stop`(worktree 는 자기 시험 DB 이름 + `_stop`)
 - 막힌 것·시험 결과는 `.claude/harness.log`에 한 줄씩(git 제외, 비밀번호 값은 가림)
 - 막혔다고 다른 방법(스크립트, 다른 셸)으로 돌아가지 않는다. 필요하면 진우에게 보고한다
 
 ## 완료 기준
-- "다 했다"는 완료가 아니다. 시험(`.venv\Scripts\python -m unittest -v`)이 전부 통과하고 그 출력을 보여 줘야 한다
+- "다 했다"는 완료가 아니다. 시험(`.venv\Scripts\python -m unittest -v`)이 전부 통과하고 그 출력을 보여 줘야 한다. 통과는 로그 마지막 줄 `OK`로 판단
+- 전체 시험은 `PODCAST_TEST_DB=podcast_test_full`로 돌린다(끝낼 때 시험과 DB 가 겹치지 않게). 11분쯤 걸려 백그라운드로 돌린다
 - bash의 `python`은 쓰지 않는다. MSYS2 Python이라 torch·psycopg가 설치되지 않는다
 - 진우가 실제로 한 번 돌려 합격해야 최종 완료
 - 끝낼 때 바꾼 파일 목록, 시험 출력, 남은 것을 보고한다

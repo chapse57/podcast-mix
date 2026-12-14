@@ -1,6 +1,7 @@
 """벡터가 없는 에피소드만 임베딩한다. 100개씩 저장하므로 끊겨도 다시 돌리면 이어진다.
 
-사용: .venv\\Scripts\\python embed_all.py --model e5|qwen [--db podcast]
+사용: .venv\\Scripts\\python embed_all.py --model e5|qwen|e5_show [--db podcast]
+e5_show 는 load_show_info.py 로 소개글을 넣은 뒤에 (소개글이 없는 채널은 이름·장르만 붙는다).
 마지막 줄: `== 완료: <모델> 빠진 수 0 ==` 또는 `== 실패: ... ==`, 종료 코드 0/1.
 """
 
@@ -23,7 +24,7 @@ def embed_all(conn, spec, encode, chunk=CHUNK, log=_log):
     snap = mixdb.latest_snapshot_id(conn)
     todo = mixdb.count_missing(conn, spec)
     total = conn.execute("select count(*) from public.episodes").fetchone()[0]
-    log(f"{spec.hf_name}: 전체 {total}, 할 것 {todo} (snapshot {snap})")
+    log(f"{spec.name}: 전체 {total}, 할 것 {todo} (snapshot {snap})")
     done, t0 = 0, time.perf_counter()
     while True:
         ids = mixdb.missing_episode_ids(conn, spec, limit=chunk)
@@ -45,6 +46,10 @@ def main(argv=None):
     model = load_model(spec)
     with mixdb.connect(args.db) as conn:
         mixdb.ensure_schema(conn)
+        if spec.with_show and not conn.execute("select count(*) from mix.show_info").fetchone()[0]:
+            # 소개글 없이 만들면 '빠진 것만' 채우는 방식이라 나중에 소개글을 넣어도 다시 안 만든다
+            print(f"== 실패: {spec.key} 는 소개글이 필요함. load_show_info.py 먼저 ==")
+            return 1
         embed_all(conn, spec, lambda texts: encode_docs(model, spec, texts))
         missing = mixdb.count_missing(conn, spec)
     if missing:

@@ -6,6 +6,8 @@
 - 같은 세션에서 연달아 HARNESS_MAX_BLOCKS 번(기본 3) 막은 뒤에는 멈추게 두되, 화면과 기록에
   "시험 실패한 채 멈춤 — 완료 아님"을 남긴다(고칠 수 없는 실패로 끝없이 도는 것을 막으려고)
 - 결과는 harness.log 에 한 줄씩
+- 시험 DB 는 전용(podcast_test_stop). Claude 가 백그라운드로 돌리는 전체 시험과 겹쳐 깨지지 않게.
+  전체 시험을 손으로 돌릴 때는 PODCAST_TEST_DB=podcast_test_full
 """
 
 import hashlib
@@ -60,11 +62,20 @@ def suite():
     return ("full", []) if mode == "full" else ("fast", list(FAST_TESTS))
 
 
+def stop_test_db(env=None):
+    """끝낼 때 시험 전용 DB. Claude 가 따로 돌리는 시험(podcast_test, podcast_test_full …)과 같은 DB 를 쓰면
+    서로 지우고 만들다 깨진다. 원래 폴더는 podcast_test_stop, worktree 는 자기 시험 DB 이름 + _stop."""
+    env = os.environ if env is None else env
+    base = (env.get("PODCAST_TEST_DB") or "").strip() or "podcast_test"
+    return base if base.endswith("_stop") else base + "_stop"
+
+
 def run_tests(modules):
     start = time.monotonic()
     try:
+        env = dict(os.environ, PYTHONIOENCODING="utf-8", PODCAST_TEST_DB=stop_test_db())
         r = subprocess.run([python_exe(), "-m", "unittest"] + modules, cwd=hc.ROOT, capture_output=True,
-                           timeout=TIMEOUT, env=dict(os.environ, PYTHONIOENCODING="utf-8"))
+                           timeout=TIMEOUT, env=env)
         out = (r.stdout + r.stderr).decode("utf-8", errors="replace")
         rc = r.returncode
     except subprocess.TimeoutExpired:

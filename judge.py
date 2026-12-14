@@ -47,7 +47,7 @@ def main(argv=None):
         elif args.redo is not None:
             redo_loop(conn, args.redo, rubric=rubric)
         else:
-            model = get_spec(args.latest_filtered).hf_name if args.latest_filtered else None
+            model = get_spec(args.latest_filtered).name if args.latest_filtered else None
             judge_loop(conn, rubric=rubric, latest_model=model, mode=APP if args.app else None)
     return 0
 

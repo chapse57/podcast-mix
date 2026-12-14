@@ -154,6 +154,18 @@ class ClaudeJudgeToolTests(DbCase):
         still = sorted(x for x in (first, second) if (scores[x] == 0) != (claude[x] == 0))
         self.assertEqual([x["episode_id"] for x in ev.disagreements(self.conn)], still)  # 맞춰진 건 빠짐
 
+    def test_save_skip_unknown(self):
+        run, _ = self.search(1)
+        e = self.episodes(run)
+        items = [{"question_no": 1, "episode_id": e[0], "score": 2, "note": "a"},
+                 {"question_no": 1, "episode_id": 1, "score": 0, "note": "검색에 없음"}]
+        with self.assertRaises(ValueError):
+            cj.save_claude(self.conn, items)
+        self.assertEqual(self.q("select count(*) from mix.judgments"), 0)         # 하나도 안 넣음
+        said = []
+        self.assertEqual(cj.save_claude(self.conn, items, skip_unknown=True, out=said.append), 1)
+        self.assertIn("(1, 1)", said[0])
+
     def test_save_validates(self):
         run, _ = self.search(1)
         e = self.episodes(run)

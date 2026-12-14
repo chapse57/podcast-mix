@@ -287,6 +287,15 @@ class StopTests(unittest.TestCase):
         self.stop()
         self.assertEqual(hc.load_state()["blocks"], {})
 
+    def test_stop_uses_own_test_db(self):
+        self.assertEqual(stop_tests.stop_test_db({}), "podcast_test_stop")
+        self.assertEqual(stop_tests.stop_test_db({"PODCAST_TEST_DB": "podcast_test"}), "podcast_test_stop")
+        self.assertEqual(stop_tests.stop_test_db({"PODCAST_TEST_DB": "podcast_test_full"}), "podcast_test_full_stop")
+        self.assertEqual(stop_tests.stop_test_db({"PODCAST_TEST_DB": "podcast_test_stop"}), "podcast_test_stop")
+        import re
+        for name in ("podcast_test_stop", "podcast_test_mcp_stop"):              # pgtest 가 받는 이름
+            self.assertRegex(name, r"^podcast_test(_[a-z0-9_]+)?$")
+
     def test_fingerprint_is_tree_hash(self):
         fp = self.saved_fns[1]()
         self.assertRegex(fp or "", r"^[0-9a-f]{40}$")

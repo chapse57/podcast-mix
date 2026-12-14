@@ -116,8 +116,15 @@ def channel_boilerplate(descriptions):
     return frozenset(k for k, n in counts.items() if k and n >= need)
 
 
-def excluded_episodes(conn):
-    """{episode_id: 이유} — 지금 public.episodes 에서 거르기에 걸리는 것."""
+REASONS = ("short", "not_en")
+
+
+def excluded_episodes(conn, skip=()):
+    """{episode_id: 이유} — 지금 public.episodes 에서 거르기에 걸리는 것.
+    skip: 끌 규칙 이름(예: ('short',)) — 그 이유로 걸린 것은 빼지 않는다."""
+    bad = set(skip) - set(REASONS)
+    if bad:
+        raise ValueError(f"모르는 거르기 규칙: {sorted(bad)} (가능: {', '.join(REASONS)})")
     by_show = defaultdict(list)
     for eid, show, title, desc in conn.execute(
             "select episode_id, show_trackid, title, description_text from public.episodes"):
@@ -127,6 +134,6 @@ def excluded_episodes(conn):
         boiler = channel_boilerplate([d for _, _, d in rows])
         for eid, title, desc in rows:
             reason = filter_reason(title, desc, boiler)
-            if reason:
+            if reason and reason not in skip:
                 out[eid] = reason
     return out

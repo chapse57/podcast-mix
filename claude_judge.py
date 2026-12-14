@@ -13,7 +13,8 @@
   .venv\\Scripts\\python claude_judge.py cards verify 파일.json   진우가 매긴 것 중 claude 판정이 없는 것
   .venv\\Scripts\\python claude_judge.py cards qwen 파일.json     Qwen 거르기 없음·지금 판 거르기 실행의 미판정
   .venv\\Scripts\\python claude_judge.py cards app 파일.json      측정용 앱 답 상위 5의 미판정
-  .venv\\Scripts\\python claude_judge.py save 파일.json
+  .venv\\Scripts\\python claude_judge.py cards pending 파일.json  아무도 안 매긴 것 전부
+  .venv\\Scripts\\python claude_judge.py save 파일.json [--skip-unknown]   검색 기록에 없는 것은 건너뜀
   .venv\\Scripts\\python claude_judge.py compare
 """
 
@@ -39,7 +40,7 @@ def verify_targets(conn):
 
 def qwen_targets(conn):
     """Qwen 의 거르기 없음·지금 판 거르기 실행에 나왔고 아무도 안 매긴 (번호, 에피소드)."""
-    return pending_judgments(conn, model=MODELS["qwen3-0.6b"].hf_name, plain_or_current=True)
+    return pending_judgments(conn, model=MODELS["qwen3-0.6b"].name, plain_or_current=True)
 
 
 def make_cards(conn, targets, rubric=None):
@@ -57,9 +58,10 @@ def make_cards(conn, targets, rubric=None):
     return cards
 
 
-def save_claude(conn, items):
+def save_claude(conn, items, skip_unknown=False, out=print):
     """[{question_no, episode_id, score, note, ask_jinwoo?}] 를 claude 판정으로 저장. 저장한 수.
-    ask_jinwoo 가 참이면 이유 앞에 ASK_TAG 를 붙인다(judge.py --ask 로 진우에게 넘김)."""
+    ask_jinwoo 가 참이면 이유 앞에 ASK_TAG 를 붙인다(judge.py --ask 로 진우에게 넘김).
+    검색 기록에 없는 (번호, 에피소드)는 오류. skip_unknown 이면 건너뛰고 알린다(미리 매긴 판정을 넣을 때)."""
     known = {tuple(r) for r in conn.execute(
         "select distinct question_no, episode_id from mix.eval_runs where question_no is not null")}
     n = 0
@@ -67,6 +69,9 @@ def save_claude(conn, items):
         for it in items:
             key = (int(it["question_no"]), int(it["episode_id"]))
             if key not in known:
+                if skip_unknown:
+                    out(f"건너뜀: 검색 기록에 없는 (번호, 에피소드) {key}")
+                    continue
                 raise ValueError(f"검색 기록에 없는 (번호, 에피소드): {key}")
             if it["score"] not in (0, 1, 2) or not str(it.get("note") or "").strip():
                 raise ValueError(f"점수(0/1/2)와 이유가 필요함: {it}")
@@ -100,10 +105,11 @@ def main(argv=None):
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("cards")
-    c.add_argument("which", choices=["verify", "qwen", "app"])
+    c.add_argument("which", choices=["verify", "qwen", "app", "pending"])
     c.add_argument("out")
     s = sub.add_parser("save")
     s.add_argument("path")
+    s.add_argument("--skip-unknown", action="store_true", help="검색 기록에 없는 (번호, 에피소드)는 건너뛰기")
     sub.add_parser("compare")
     args = ap.parse_args(argv)
 
@@ -111,13 +117,16 @@ def main(argv=None):
         mixdb.ensure_schema(conn)
         if args.cmd == "cards":
             targets = {"verify": verify_targets, "qwen": qwen_targets,
-                       "app": lambda c: pending_judgments(c, mode=APP)}[args.which](conn)
+                       "app": lambda c: pending_judgments(c, mode=APP),
+                       "pending": pending_judgments}[args.which](conn)
             cards = make_cards(conn, targets)
             Path(args.out).write_text(json.dumps(cards, ensure_ascii=False, indent=1), encoding="utf-8")
             print(f"카드 {len(cards)}개 → {args.out}")
         elif args.cmd == "save":
             items = json.loads(Path(args.path).read_text(encoding="utf-8"))
-            print(f"claude 판정 {save_claude(conn, items)}개 저장")
+            print(f"claude 판정 {save_claude(conn, items, args.skip_unknown)}개 저장")
+            left = pending_judgments(conn)
+            print(f"아무도 안 매긴 것 {len(left)}개" + (" → claude_judge.py cards pending 로 뽑아 Claude 에게" if left else ""))
         else:
             a = agreement(conn)
             if not a["n"]:

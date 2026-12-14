@@ -91,11 +91,12 @@ def load_rubric(path=RUBRIC_PATH):
 
 # ---------- 검색 ----------
 
-def search_with_vector(conn, spec, qvec, question, top=5, mode="ko", question_no=None, exclude=None):
+def search_with_vector(conn, spec, qvec, question, top=5, mode="ko", question_no=None, exclude=None,
+                       filter_skip=None):
     """질문 벡터로 가까운 에피소드 top 개를 찾아 mix.eval_runs 에 남긴다. (run_id, 결과 줄들)을 돌려준다.
     question 은 실제 보낸 문장, question_no 는 RUBRIC.md 번호(없으면 판정하지 않는 자유 질문).
     exclude 를 주면(검색 거르기) 그 episode_id 들을 빼고 찾고, eval_runs.filtered 를 true,
-    filter_version 을 지금 거르기 판(textfilter.VERSION)으로 남긴다."""
+    filter_version 을 지금 거르기 판(textfilter.VERSION)으로 남긴다. filter_skip: 끈 규칙(예: 'short')을 남긴다."""
     vec = mixdb.vector_literal(qvec)
     rows = conn.execute(
         f"""select e.episode_id, coalesce(s.title, '(채널 없음)'), e.title,
@@ -106,16 +107,20 @@ def search_with_vector(conn, spec, qvec, question, top=5, mode="ko", question_no
             where v.model = %s and not (v.episode_id = any(%s::bigint[]))
             order by v.embedding <=> %s::mix.vector
             limit %s""",
-        (vec, spec.hf_name, list(exclude or ()), vec, top)).fetchall()
+        (vec, spec.name, list(exclude or ()), vec, top)).fetchall()
     run_id = uuid.uuid4()
     snap = mixdb.latest_snapshot_id(conn)
+    if filter_skip and exclude is None:
+        raise ValueError("filter_skip 은 거르기(exclude)와 함께")
+    # filter_skip 칸은 ensure_schema 가 만든다. 칸이 없는 옛 DB 에서도 보통 검색은 되게
+    skip_col, skip_val, skip_arg = (", filter_skip", ", %s", (filter_skip,)) if filter_skip else ("", "", ())
     with conn.transaction(), conn.cursor() as cur:
         cur.executemany(
-            """insert into mix.eval_runs (run_id, snapshot_id, model, question_no, query_mode, question, rank,
-                                          episode_id, similarity, filtered, filter_version)
-               values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
-            [(run_id, snap, spec.hf_name, question_no, mode, question, rank, eid, sim, exclude is not None,
-              textfilter.VERSION if exclude is not None else None)
+            f"""insert into mix.eval_runs (run_id, snapshot_id, model, question_no, query_mode, question, rank,
+                                          episode_id, similarity, filtered, filter_version{skip_col})
+               values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s{skip_val})""",
+            [(run_id, snap, spec.name, question_no, mode, question, rank, eid, sim, exclude is not None,
+              textfilter.VERSION if exclude is not None else None, *skip_arg)
              for rank, (eid, _, _, sim) in enumerate(rows, 1)])
     return run_id, [(rank, *row) for rank, row in enumerate(rows, 1)]
 
@@ -146,7 +151,7 @@ def record_app_run(conn, spec, question_no, question, picks, filter_version=None
             """insert into mix.eval_runs (run_id, ran_at, snapshot_id, model, question_no, query_mode, question,
                                           rank, episode_id, similarity, filtered, filter_version, measured)
                values (%s, coalesce(%s, now()), %s, %s, %s, %s, %s, %s, %s, null, true, %s, %s)""",
-            [(run_id, ran_at, snap, spec.hf_name, question_no, APP, question, rank, eid, fv, bool(measured))
+            [(run_id, ran_at, snap, spec.name, question_no, APP, question, rank, eid, fv, bool(measured))
              for rank, eid in picks])
     return run_id
 
@@ -166,6 +171,11 @@ order by question_no, query_mode, started desc
 def latest_filtered_runs(conn, model):
     """model 의 지금 판 거르기 검색 중 (질문 번호, 방식)마다 가장 최근 실행의 run_id 들."""
     return [r[0] for r in conn.execute(LATEST_FILTERED_RUNS_SQL, {"model": model, "cur": textfilter.VERSION})]
+
+
+def skip_col(conn):
+    """eval_runs.filter_skip 을 SQL 에 쓰는 글 (칸이 없는 옛 DB 면 null)."""
+    return "r.filter_skip" if mixdb.has_column(conn, "eval_runs", "filter_skip") else "null::text"
 
 
 def measured_col(conn):
@@ -464,8 +474,10 @@ def report_rows(conn, top=TOP_FOR_REPORT, first=JINWOO):
     rows = conn.execute(
         f"""select r.run_id, min(r.ran_at), r.model, r.question_no, r.query_mode, bool_or(r.filtered),
                   max(r.filter_version), r.question, array_agg(j.score order by r.rank),
-                  array_agg(j.judge order by r.rank), bool_and({measured_col(conn)})
+                  array_agg(j.judge order by r.rank), bool_and({measured_col(conn)}), max({skip_col(conn)}),
+                  array_agg(r.episode_id order by r.rank), array_agg(e.show_trackid order by r.rank)
            from mix.eval_runs r
+           left join public.episodes e on e.episode_id = r.episode_id
            {EFFECTIVE_JUDGMENT_JOIN}
            where r.rank <= %(top)s
            group by r.run_id, r.model, r.question_no, r.query_mode, r.question
@@ -473,12 +485,26 @@ def report_rows(conn, top=TOP_FOR_REPORT, first=JINWOO):
     return [{"run_id": run_id, "ran_at": ran_at, "model": model, "question_no": no, "mode": mode,
              "filtered": filtered, "filter_version": fv, "question": q, "scores": scores, "judges": judges,
              "verdict": verdict(scores), "unjudged": sum(x is None for x in scores),
-             "by_claude": sum(x == CLAUDE for x in judges), "measured": measured}
-            for run_id, ran_at, model, no, mode, filtered, fv, q, scores, judges, measured in rows]
+             "by_claude": sum(x == CLAUDE for x in judges), "measured": measured, "filter_skip": skip,
+             "episode_ids": eids, "shows": shows, "channel_max": channel_max(shows)}
+            for run_id, ran_at, model, no, mode, filtered, fv, q, scores, judges, measured, skip, eids, shows
+            in rows]
+
+
+def channel_max(shows):
+    """상위 결과 중 한 채널이 차지한 최대 개수 (채널을 모르는 것은 각각 따로 친다)."""
+    known = [s for s in shows if s is not None]
+    return max([known.count(s) for s in set(known)] + [1 if shows else 0])
+
+
+def column_mode(mode, filter_skip):
+    """비교 칸 이름에 쓰는 방식. 거르기 규칙을 끈 실행은 따로 칸: 'en (short 끔)'."""
+    return f"{mode} ({filter_skip} 끔)" if filter_skip else mode
 
 
 def compare_table(rows):
-    """(모델, 방식, 거르기 판)별·질문 번호별로 가장 최근 실행의 점수·판정·0점 수·2점 수.
+    """(모델, 방식, 거르기 판)별·질문 번호별로 가장 최근 실행의 점수·판정·0점 수·2점 수·한 채널 최대 개수.
+    거르기 규칙을 끈 실행은 방식 자리에 column_mode 를 써 따로 칸이 된다.
     돌려주는 값: {(model, mode, filter_version): {question_no: {...}}}. filter_version 은 거르기 없으면 None.
     실제로 실행한 조합만 생긴다. 번호 없는 자유 질문과 측정용 아닌 앱 답은 뺀다."""
     table = {}
@@ -486,10 +512,12 @@ def compare_table(rows):
         if r["question_no"] is None or (r["mode"] == APP and not r.get("measured")):
             continue
         s = r["scores"]
-        table.setdefault((r["model"], r["mode"], r["filter_version"]), {})[r["question_no"]] = {
+        key = (r["model"], column_mode(r["mode"], r.get("filter_skip")), r["filter_version"])
+        table.setdefault(key, {})[r["question_no"]] = {
             "scores": s, "judges": r["judges"], "verdict": r["verdict"], "unjudged": r["unjudged"],
             "by_claude": r["by_claude"], "zeros": sum(x == 0 for x in s), "twos": sum(x == 2 for x in s),
-            "run_id": r["run_id"]}
+            "run_id": r["run_id"], "channel_max": r.get("channel_max"), "episode_ids": r.get("episode_ids"),
+            "filter_skip": r.get("filter_skip")}
     return table
 
 

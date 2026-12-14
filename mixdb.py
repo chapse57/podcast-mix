@@ -9,7 +9,7 @@ import random
 
 import psycopg
 
-from embedding import MODELS, doc_text, text_md5
+from embedding import MODELS, doc_text, doc_text_show, text_md5
 from sync_from_server import SNAPSHOTS_DDL
 
 READER_ROLE = "podcast_reader"
@@ -32,7 +32,7 @@ def _vector_table_ddl(spec):
     # 모델마다 벡터 길이가 달라 표를 나눈다. 길이를 박아 두어야 HNSW 색인을 걸 수 있고, 잘못된 길이는 DB가 막는다
     return f"""
 create table if not exists mix.{spec.table} (
-    model       text   not null check (model = '{spec.hf_name}'),
+    model       text   not null check (model = '{spec.name}'),
     episode_id  bigint not null,
     snapshot_id bigint not null references mix.snapshots(id),
     text_md5    text   not null,
@@ -85,6 +85,18 @@ create table if not exists mix.eval_runs (
 alter table mix.eval_runs add column if not exists filtered boolean not null default false;
 -- 거르기 규칙 판(textfilter.VERSION). 거르기를 안 썼으면 null
 alter table mix.eval_runs add column if not exists filter_version smallint;
+-- 거르기에서 끈 규칙(textfilter 이유 이름, 예: 'short'). 비면 그 판 규칙 전부
+alter table mix.eval_runs add column if not exists filter_skip text;
+-- 쇼 소개글(RSS 에서 받음, fetch_show_rss.py → load_show_info.py). public.shows 에는 소개글 칸이 없다
+create table if not exists mix.show_info (
+    trackid        bigint primary key,
+    rssurl         text,
+    ok             boolean not null,          -- 소개글을 받았는가
+    description    text not null default '',
+    has_transcript boolean not null default false,  -- RSS 에피소드에 podcast:transcript 가 있는가 (세기만)
+    error          text,
+    fetched_at     timestamptz
+);
 grant usage on schema mix to {reader};
 grant select on all tables in schema mix to {reader};
 alter default privileges for role podcast in schema mix grant select on tables to {reader};
@@ -163,7 +175,7 @@ def store_vectors(conn, spec, snapshot_id, rows):
                 on conflict (model, episode_id) do update
                 set snapshot_id = excluded.snapshot_id, text_md5 = excluded.text_md5,
                     embedding = excluded.embedding, embedded_at = now()""",
-            [(spec.hf_name, eid, snapshot_id, md5, vector_literal(v)) for eid, md5, v in rows],
+            [(spec.name, eid, snapshot_id, md5, vector_literal(v)) for eid, md5, v in rows],
         )
 
 
@@ -173,7 +185,15 @@ def sample_episode_ids(conn, n, seed):
     return sorted(random.Random(seed).sample(ids, min(n, len(ids))))
 
 
-def episode_texts(conn, episode_ids):
+def episode_texts(conn, episode_ids, spec=None):
+    """[(episode_id, 임베딩할 글)]. spec.with_show 면 채널 이름·장르·소개글(mix.show_info)을 붙인다."""
+    if spec is not None and spec.with_show:
+        rows = conn.execute(
+            """select e.episode_id, e.title, e.description_text, s.title, s.genre, i.description
+               from public.episodes e left join public.shows s on s.trackid = e.show_trackid
+               left join mix.show_info i on i.trackid = e.show_trackid and i.ok
+               where e.episode_id = any(%s) order by e.episode_id""", (list(episode_ids),)).fetchall()
+        return [(eid, doc_text_show(t, d, st, g, sd)) for eid, t, d, st, g, sd in rows]
     rows = conn.execute(
         "select episode_id, title, description_text from public.episodes where episode_id = any(%s) "
         "order by episode_id", (list(episode_ids),)).fetchall()
@@ -182,7 +202,7 @@ def episode_texts(conn, episode_ids):
 
 def embed_episodes(conn, spec, encode, episode_ids, snapshot_id):
     """에피소드 글을 만들고 encode(texts) → (n, dim) 으로 바꿔 저장한다. 저장한 수를 돌려준다."""
-    items = episode_texts(conn, episode_ids)
+    items = episode_texts(conn, episode_ids, spec)
     vecs = encode([t for _, t in items])
     if len(vecs) != len(items) or any(len(v) != spec.dim for v in vecs):
         raise ValueError(f"{spec.key}: 벡터 모양이 다름 (기대 {len(items)}×{spec.dim})")
@@ -197,7 +217,7 @@ def missing_episode_ids(conn, spec, limit=None):
             where not exists (select 1 from mix.{spec.table} v
                               where v.model = %s and v.episode_id = e.episode_id)
             order by e.episode_id limit %s""",
-        (spec.hf_name, limit))]
+        (spec.name, limit))]
 
 
 def count_missing(conn, spec):
@@ -206,5 +226,5 @@ def count_missing(conn, spec):
         f"""select count(*) from public.episodes e
             where not exists (select 1 from mix.{spec.table} v
                               where v.model = %s and v.episode_id = e.episode_id)""",
-        (spec.hf_name,),
+        (spec.name,),
     ).fetchone()[0]
