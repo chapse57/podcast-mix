@@ -1,0 +1,25 @@
+# 서비스 이미지(Dockerfile)에 넣지 않는 것. 비밀번호·키·큰 데이터는 절대 넣지 않는다
+.env
+*.env
+sync.conf
+secrets/
+.git
+.gitattributes
+.gitignore
+.claude/
+.venv/
+.hf-cache/
+dump/
+data/
+app_runs/
+parallel-log/
+remote/
+tests/
+__pycache__/
+**/__pycache__/
+*.pyc
+mcp_server/calls.log
+compose.yaml
+Dockerfile
+.dockerignore
+*.md

@@ -13,6 +13,7 @@
   .venv\\Scripts\\python claude_judge.py cards verify 파일.json   진우가 매긴 것 중 claude 판정이 없는 것
   .venv\\Scripts\\python claude_judge.py cards qwen 파일.json     Qwen 거르기 없음·지금 판 거르기 실행의 미판정
   .venv\\Scripts\\python claude_judge.py cards app 파일.json      측정용 앱 답 상위 5의 미판정
+  .venv\\Scripts\\python claude_judge.py cards service 파일.json  RAG 서비스 답(service_answers.py)의 미판정
   .venv\\Scripts\\python claude_judge.py cards pending 파일.json  아무도 안 매긴 것 전부
   .venv\\Scripts\\python claude_judge.py save 파일.json [--skip-unknown]   검색 기록에 없는 것은 건너뜀
   .venv\\Scripts\\python claude_judge.py compare
@@ -25,8 +26,8 @@ from pathlib import Path
 
 import mixdb
 from embedding import MODELS
-from evaluation import (APP, ASK_TAG, CIRCLED, CLAUDE, JINWOO, episode_card, load_rubric, pending_judgments,
-                        save_judgment)
+from evaluation import (APP, ASK_TAG, CIRCLED, CLAUDE, JINWOO, SERVICE, episode_card, load_rubric,
+                        pending_judgments, save_judgment)
 
 
 def verify_targets(conn):
@@ -105,7 +106,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("cards")
-    c.add_argument("which", choices=["verify", "qwen", "app", "pending"])
+    c.add_argument("which", choices=["verify", "qwen", "app", "service", "pending"])
     c.add_argument("out")
     s = sub.add_parser("save")
     s.add_argument("path")
@@ -118,6 +119,7 @@ def main(argv=None):
         if args.cmd == "cards":
             targets = {"verify": verify_targets, "qwen": qwen_targets,
                        "app": lambda c: pending_judgments(c, mode=APP),
+                       "service": lambda c: pending_judgments(c, mode=SERVICE),
                        "pending": pending_judgments}[args.which](conn)
             cards = make_cards(conn, targets)
             Path(args.out).write_text(json.dumps(cards, ensure_ascii=False, indent=1), encoding="utf-8")

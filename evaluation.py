@@ -10,6 +10,7 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
+import migrate_service
 import mixdb
 import textfilter
 
@@ -154,6 +155,34 @@ def record_app_run(conn, spec, question_no, question, picks, filter_version=None
             [(run_id, ran_at, snap, spec.name, question_no, APP, question, rank, eid, fv, bool(measured))
              for rank, eid in picks])
     return run_id
+
+
+SERVICE = "service"
+
+
+def record_service_run(conn, spec, question_no, question, run_id, episode_ids, filter_version=None,
+                       snapshot_id=None):
+    """RAG 서비스(service/ ask)가 고른 답을 실행 하나로 남긴다. run_id 는 ask 의 run_id(= mix.service_runs.run_id).
+    순위 = picks 순서, similarity 는 비운다. 서비스 검색은 늘 거르기를 쓰므로 filtered = true.
+    snapshot_id 를 안 주면 최신 사본. migrate_service.py 를 먼저 돌려야 한다.
+    같은 run_id 가 이미 있으면 넣지 않고 False, 넣었으면 True."""
+    if not migrate_service.has_service_mode(conn):
+        raise SystemExit("mix.eval_runs 가 아직 서비스 답을 받지 못함. 진우가 먼저: "
+                         ".venv\\Scripts\\python migrate_service.py")
+    if not episode_ids:
+        raise ValueError("기록할 답이 없음")
+    if conn.execute("select exists (select 1 from mix.eval_runs where run_id = %s)", (run_id,)).fetchone()[0]:
+        return False
+    snap = snapshot_id or mixdb.latest_snapshot_id(conn)
+    fv = filter_version or textfilter.VERSION
+    with conn.transaction(), conn.cursor() as cur:
+        cur.executemany(
+            """insert into mix.eval_runs (run_id, snapshot_id, model, question_no, query_mode, question,
+                                          rank, episode_id, similarity, filtered, filter_version)
+               values (%s, %s, %s, %s, %s, %s, %s, %s, null, true, %s)""",
+            [(run_id, snap, spec.name, question_no, SERVICE, question, rank, eid, fv)
+             for rank, eid in enumerate(episode_ids, 1)])
+    return True
 
 
 # ---------- 판정 ----------
