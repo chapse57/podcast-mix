@@ -446,6 +446,20 @@ class SessionInfoTests(unittest.TestCase):
                          ("agent-harness", "podcast_test_harness"))
         self.assertEqual(by_folder["podcast-dev-harness"]["job"], "하네스 보강")
 
+    def test_roles_second_round(self):
+        """2회차 표도 읽고, 1회차 표를 덮어쓰지 않는다."""
+        by_folder = {r["folder"]: r for r in self.ROLES}
+        self.assertEqual((by_folder["podcast-dev-service"]["branch"], by_folder["podcast-dev-service"]["db"]),
+                         ("agent-service", "podcast_test_service"))
+        self.assertEqual((by_folder["podcast-dev-evalops"]["branch"], by_folder["podcast-dev-evalops"]["db"]),
+                         ("agent-evalops", "podcast_test_evalops"))
+        self.assertEqual(by_folder["podcast-dev-mcp"]["branch"], "agent-mcp")
+        role, db, warns = self.check("podcast-dev-service", "agent-service", local_db="podcast_test_service")
+        self.assertEqual((db, warns), ("podcast_test_service", []))
+        self.assertIn("에이전트 A", role)
+        _, _, w = self.check("podcast-dev-service", "agent-evalops", local_db="podcast_test_service")
+        self.assertTrue(any("다른 사람 자리" in x for x in w), w)
+
     def check(self, folder, branch, env_db=None, local_db=None, worktree=True):
         return session_info.check(Path("C:/Users/PC") / folder, branch, env_db, local_db, self.ROLES, worktree)
 

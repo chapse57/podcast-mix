@@ -1,6 +1,6 @@
 """SessionStart 훅: 창이 열릴 때 지금 폴더·브랜치·역할·시험 DB 를 한 줄로 보여 준다.
 
-- 역할은 PARALLEL.md 의 '누가 어디서' 표(폴더·브랜치·시험 DB)와 '원래 폴더(`podcast-dev`, main)' 문장으로 정한다
+- 역할은 PARALLEL.md 의 '누가 어디서' 표들(회차마다 하나, 폴더·브랜치·시험 DB)과 '원래 폴더(`podcast-dev`, main)' 문장으로 정한다
 - 폴더, 브랜치, 시험 DB 가 서로 다른 역할을 가리키면(또는 표에 없으면) 크게 경고한다
 - 한 줄 정보와 경고는 harness.log 에도 남긴다
 - 경고만 할 뿐 창을 막지는 않는다(폴더 밖 고치기는 guard.py 가 막는다)
@@ -33,22 +33,22 @@ def parse_roles(text):
     if m:
         roles.append({"name": "진우", "job": "원래 폴더(합치기·실제 실행)", "folder": Path(m.group(1)).name,
                       "branch": m.group(2), "db": m.group(3)})
-    agents = None
+    agents, groups = None, []
     for line in text.splitlines():
         if not line.startswith("|"):
             continue
         cells = [c.strip() for c in line.strip().strip("|").split("|")]
-        if agents is None:
-            if len(cells) > 1 and cells[0] == "" and all(cells[1:]):   # '| | 에이전트 1 | 에이전트 2 |' 머리줄
-                agents = [{"name": c} for c in cells[1:]]
+        if len(cells) > 1 and cells[0] == "" and all(cells[1:]):   # '| | 에이전트 1 | 에이전트 2 |' 머리줄. 회차마다 표 하나
+            agents = [{"name": c} for c in cells[1:]]
+            groups.append(agents)
             continue
-        if cells and cells[0] in ROW_KEYS:
+        if agents is not None and cells and cells[0] in ROW_KEYS:
             for agent, v in zip(agents, cells[1:]):
                 v = _cell(v)
                 if ROW_KEYS[cells[0]] == "folder":
                     v = re.split(r"[\\/]", v)[-1]
                 agent[ROW_KEYS[cells[0]]] = v
-    roles += [a for a in agents or [] if {"folder", "branch", "db"} <= a.keys()]
+    roles += [a for g in groups for a in g if {"folder", "branch", "db"} <= a.keys()]
     return roles
 
 
