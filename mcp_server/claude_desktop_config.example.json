@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "podcast-mix": {
+      "command": "C:\\Users\\PC\\podcast-dev\\.venv\\Scripts\\python.exe",
+      "args": ["C:\\Users\\PC\\podcast-dev\\mcp_server\\run.py"]
+    }
+  }
+}

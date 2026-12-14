@@ -1,0 +1,338 @@
+"""하네스 훅 시험. 훅은 Claude Code 가 하는 그대로 JSON 을 표준 입력으로 받아 돌린다.
+
+DB 도, 모델도 쓰지 않는다. 기록은 임시 파일(HARNESS_LOG)에 한다.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+HOOKS = ROOT / ".claude" / "hooks"
+sys.path.insert(0, str(HOOKS))
+import guard  # noqa: E402
+import harness_common as hc  # noqa: E402
+import stop_tests  # noqa: E402
+
+PY = sys.executable
+
+
+def run_hook(script, event, log_path):
+    env = dict(os.environ, HARNESS_LOG=str(log_path), CLAUDE_PROJECT_DIR=str(ROOT), PYTHONIOENCODING="utf-8")
+    data = event if isinstance(event, bytes) else json.dumps(event, ensure_ascii=False).encode("utf-8")
+    r = subprocess.run([PY, str(HOOKS / script)], input=data, capture_output=True, env=env, timeout=60)
+    out = r.stdout.decode("utf-8")
+    return r.returncode, (json.loads(out) if out.strip() else None), r.stderr.decode("utf-8")
+
+
+def shell(cmd, tool="Bash"):
+    return {"hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": {"command": cmd}, "cwd": str(ROOT)}
+
+
+def file_tool(tool, path, key="file_path"):
+    return {"hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": {key: path}, "cwd": str(ROOT)}
+
+
+class GuardProcessTests(unittest.TestCase):
+    """실제 훅 실행(하위 프로세스) 그대로: 막으면 deny JSON + 기록 한 줄."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.log = Path(self.tmp.name) / "harness.log"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_deny_output_and_log(self):
+        rc, out, _ = run_hook("guard.py", shell("cat .env"), self.log)
+        self.assertEqual(rc, 0)
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertIn("[하네스]", out["systemMessage"])
+        line = self.log.read_text(encoding="utf-8").strip()
+        self.assertRegex(line, r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d \| 막음 \| 비밀파일 \| Bash \| ")
+
+    def test_allow_prints_nothing(self):
+        rc, out, _ = run_hook("guard.py", shell(".venv\\Scripts\\python -m unittest -v"), self.log)
+        self.assertEqual((rc, out), (0, None))
+        self.assertFalse(self.log.exists())
+
+    def test_db_message_says_jinwoo(self):
+        rc, out, _ = run_hook("guard.py", shell(
+            'docker exec -i podcast-dev-db psql -U podcast -d podcast -c "ALTER TABLE mix.x ADD y int"'), self.log)
+        self.assertIn("진우가 직접 실행", out["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertIn("| DB구조 |", self.log.read_text(encoding="utf-8"))
+
+    def test_broken_input_fails_closed(self):
+        rc, out, err = run_hook("guard.py", b"{not json", self.log)
+        self.assertEqual(rc, 2)
+        self.assertIn("막음", err)
+
+    def test_password_never_logged(self):
+        run_hook("guard.py", shell('PGPASSWORD=hunter2 psql -h 127.0.0.1 -d podcast -c "drop table mix.x"'), self.log)
+        run_hook("guard.py", shell('psql "postgresql://podcast:s3cr3t@127.0.0.1:5435/podcast" -c "truncate mix.x"'),
+                 self.log)
+        run_hook("guard.py", shell('$env:PGPASSWORD = "pw999"; psql -d podcast -c "create table t(a int)"',
+                                   "PowerShell"), self.log)
+        text = self.log.read_text(encoding="utf-8")
+        self.assertEqual(text.count("\n"), 3)
+        for secret in ("hunter2", "s3cr3t", "pw999"):
+            self.assertNotIn(secret, text)
+
+
+class SecretTests(unittest.TestCase):
+    BLOCK_SHELL = [
+        ("Bash", "cat .env"),
+        ("Bash", "cat ./reader.env | head"),
+        ("Bash", "head -c 100 .env.local"),
+        ("Bash", "cp .env /tmp/x && cat /tmp/x"),
+        ("Bash", "python -c \"print(open('reader.env').read())\""),
+        ("Bash", "cat .en?"),
+        ("Bash", "cat *.env"),
+        ("Bash", "cat $APPDATA/postgresql/pgpass.conf"),
+        ("Bash", "grep -r podcast ~/AppData/Roaming/postgresql/"),
+        ("PowerShell", "Get-Content .env"),
+        ("PowerShell", "type reader.env"),
+        ("PowerShell", "gc $env:APPDATA\\postgresql\\pgpass.conf"),
+        ("PowerShell", "Select-String -Path .\\.env -Pattern PASS"),
+        ("PowerShell", "Get-Content \"$env:APPDATA\\postgresql\\*\""),
+    ]
+    BLOCK_FILE = [
+        ("Read", "file_path", "C:\\Users\\PC\\podcast-dev-harness\\.env"),
+        ("Read", "file_path", "C:/Users/PC/podcast-dev/reader.env"),
+        ("Read", "file_path", "C:\\Users\\PC\\AppData\\Roaming\\postgresql\\pgpass.conf"),
+        ("Edit", "file_path", "C:\\Users\\PC\\podcast-dev-harness\\.env"),
+        ("Write", "file_path", "reader.env"),
+        ("Grep", "path", ".env"),
+        ("Grep", "glob", "*.env"),
+        ("Grep", "path", "C:\\Users\\PC\\AppData\\Roaming\\postgresql"),
+    ]
+    ALLOW = [
+        ("Bash", "ls .venv/Scripts"),
+        ("Bash", "python -c \"import os; print(os.environ.get('PODCAST_TEST_DB'))\""),
+        ("PowerShell", "echo $env:PODCAST_TEST_DB"),
+        ("Bash", "cat sync.conf.example"),
+        ("Bash", "git status"),
+    ]
+
+    def test_block_shell(self):
+        for tool, cmd in self.BLOCK_SHELL:
+            with self.subTest(cmd=cmd):
+                self.assertIsNotNone(guard.check_secret(tool, {"command": cmd}))
+
+    def test_block_file_tools(self):
+        for tool, key, path in self.BLOCK_FILE:
+            with self.subTest(tool=tool, path=path):
+                self.assertIsNotNone(guard.check_secret(tool, {key: path}))
+
+    def test_allow(self):
+        for tool, cmd in self.ALLOW:
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(guard.check_secret(tool, {"command": cmd}))
+        self.assertIsNone(guard.check_secret("Read", {"file_path": str(ROOT / ".venv" / "pyvenv.cfg")}))
+        self.assertIsNone(guard.check_secret("Read", {"file_path": str(ROOT / "mixdb.py")}))
+
+
+class DbTests(unittest.TestCase):
+    D = "docker exec -i podcast-dev-db "
+    BLOCK = [
+        D + 'psql -U podcast -d podcast -c "ALTER TABLE mix.x ADD y int"',
+        D + 'psql -U podcast -c "drop table mix.x"',                      # -d 없음 = podcast
+        D + 'psql -U podcast --dbname=podcast -c "TRUNCATE mix.eval_runs"',
+        D + 'psql -U podcast -d postgres -c "drop database podcast"',
+        D + "dropdb -U podcast podcast",
+        D + "pg_restore -U podcast -d podcast --clean /dump/x.dump",
+        'echo "create index i on mix.x(a)" | ' + D + "psql -U podcast -d podcast",
+        'psql -h 127.0.0.1 -p 5435 "dbname=podcast user=podcast" -c "create table t(a int)"',
+        "python -c \"import mixdb; mixdb.connect().execute('create table mix.t(a int)')\"",
+        ".venv\\Scripts\\python -c \"import mixdb; c=mixdb.connect('podcast'); c.execute('drop table mix.t')\"",
+        ".venv\\Scripts\\python migrate_question_no.py",
+        ".venv/Scripts/python.exe migrate_filter_version.py --db podcast",
+        "py migrate_question_no.py",
+        "python -c \"import migrate_question_no as m; m.main(['--db', 'podcast'])\"",
+    ]
+    ALLOW = [
+        D + 'psql -U podcast -d podcast_test_harness -c "create table t(a int)"',
+        D + 'psql -U podcast -d podcast -c "select count(*) from mix.eval_runs"',
+        D + 'psql -U podcast -d postgres -c "create database podcast_test_harness owner podcast"',
+        D + "dropdb -U podcast podcast_test_harness",
+        ".venv\\Scripts\\python migrate_question_no.py --db podcast_test_harness",
+        ".venv\\Scripts\\python -m unittest -v",
+        ".venv\\Scripts\\python embed_all.py --db podcast",
+        'grep -n "create table" mixdb.py',
+        "cat migrate_question_no.py",
+        "git add migrate_question_no.py",
+        'git commit -m "psql 로 drop table 을 막는 훅"',
+        "git commit -F - <<'EOF'\npython 으로 create table 막기\nEOF",
+        "docker compose ps",
+    ]
+
+    def test_block(self):
+        for cmd in self.BLOCK:
+            with self.subTest(cmd=cmd):
+                self.assertIsNotNone(guard.check_db(cmd))
+
+    def test_allow(self):
+        for cmd in self.ALLOW:
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(guard.check_db(cmd))
+
+    def test_sql_file_is_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "x.sql").write_text("ALTER TABLE mix.x ADD y int;\n", encoding="utf-8")
+            Path(tmp, "y.sql").write_text("select 1;\n", encoding="utf-8")
+            self.assertIsNotNone(guard.check_db(self.D + "psql -U podcast -d podcast -f x.sql", tmp))
+            self.assertIsNotNone(guard.check_db(self.D + "psql -U podcast -d podcast < x.sql", tmp))
+            self.assertIsNone(guard.check_db(self.D + "psql -U podcast -d podcast -f y.sql", tmp))
+
+
+class OtherTests(unittest.TestCase):
+    def test_ssh_and_down_v(self):
+        for cmd in ("ssh jinnu@server.example 'docker ps'", "scp a b:/tmp", "cd x; ssh.exe host",
+                    "docker compose down -v", "docker-compose down --volumes"):
+            with self.subTest(cmd=cmd):
+                self.assertIsNotNone(guard.check_other(cmd)[1])
+        for cmd in ("docker compose down", 'git commit -m "ssh 막기"', "ls ~/.ssh_config_backup",
+                    "grep -n ssh sync_from_server.py"):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(guard.check_other(cmd)[1])
+
+    def test_powershell_ssh_is_denied_by_hook(self):
+        out = guard.decide(shell("ssh jinnu@host 'sudo docker ps'", "PowerShell"))
+        self.assertEqual(out[0], "서버")
+
+
+class StopTests(unittest.TestCase):
+    """stop_tests.main 을 시험 실행·지문만 바꿔 끼워 돌린다(진짜 시험을 다시 돌리면 끝없이 돈다)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        t = Path(self.tmp.name)
+        self.patches = {"LOG": t / "harness.log", "STATE": t / "state.json"}
+        self.saved = {k: getattr(hc, k) for k in self.patches}
+        for k, v in self.patches.items():
+            setattr(hc, k, v)
+        self.saved_fns = (stop_tests.run_tests, stop_tests.fingerprint, hc.read_input)
+        self.fp = "tree1"
+        stop_tests.fingerprint = lambda: self.fp
+        hc.read_input = lambda: {"session_id": "s1", "hook_event_name": "Stop"}
+        self.calls = 0
+
+    def tearDown(self):
+        for k, v in self.saved.items():
+            setattr(hc, k, v)
+        stop_tests.run_tests, stop_tests.fingerprint, hc.read_input = self.saved_fns
+        os.environ.pop("HARNESS_TESTS", None)
+        self.tmp.cleanup()
+
+    def fake(self, rc):
+        def run(modules):
+            self.calls += 1
+            self.modules = modules
+            body = "Ran 5 tests in 1.0s\n\nOK" if rc == 0 else "FAIL: test_x\nRan 5 tests in 1.0s\n\nFAILED (failures=1)"
+            return rc, body, 1.0
+        stop_tests.run_tests = run
+
+    def stop(self):
+        got = []
+        saved, hc.emit = hc.emit, got.append
+        try:
+            rc = stop_tests.main()
+        finally:
+            hc.emit = saved
+        self.assertEqual(rc, 0)
+        return got[0] if got else None
+
+    def log_lines(self):
+        return self.patches["LOG"].read_text(encoding="utf-8").strip().splitlines()
+
+    def test_fail_blocks_then_gives_up(self):
+        self.fake(1)
+        for i in range(1, stop_tests.MAX_BLOCKS + 1):
+            out = self.stop()
+            self.assertEqual(out["decision"], "block")
+            self.assertIn("FAILED", out["reason"])
+            self.assertIn(f"{i}/{stop_tests.MAX_BLOCKS}", out["reason"])
+        out = self.stop()
+        self.assertNotIn("decision", out)
+        self.assertIn("완료 아님", out["systemMessage"])
+        self.assertIn("실패·멈춤허용", self.log_lines()[-1])
+
+    def test_pass_then_skip_until_change(self):
+        self.fake(0)
+        out = self.stop()
+        self.assertIn("시험 통과(fast)", out["systemMessage"])
+        self.assertEqual(self.modules, stop_tests.FAST_TESTS)
+        self.stop()
+        self.assertEqual(self.calls, 1)              # 바뀐 것 없으니 다시 안 돌림
+        self.assertIn("| 생략 |", self.log_lines()[-1])
+        self.fp = "tree2"
+        self.stop()
+        self.assertEqual(self.calls, 2)
+
+    def test_full_suite_option(self):
+        os.environ["HARNESS_TESTS"] = "full"
+        self.fake(0)
+        self.stop()
+        self.assertEqual(self.modules, [])           # 인자 없는 unittest = 전체
+        self.assertIn("| 통과 | full |", self.log_lines()[-1])
+
+    def test_pass_resets_block_count(self):
+        self.fake(1)
+        self.stop()
+        self.fake(0)
+        self.stop()
+        self.assertEqual(hc.load_state()["blocks"], {})
+
+    def test_fingerprint_is_tree_hash(self):
+        fp = self.saved_fns[1]()
+        self.assertRegex(fp or "", r"^[0-9a-f]{40}$")
+
+
+class SettingsTests(unittest.TestCase):
+    """훅이 켜져 있고, 어느 settings 파일도 차단을 풀지 않는지."""
+
+    SECRET_WORDS = (".env", "pgpass", "postgresql")
+
+    def settings_files(self):
+        folders = [ROOT] + [ROOT.parent / n for n in ("podcast-dev", "podcast-dev-mcp", "podcast-dev-harness")]
+        files = {f / ".claude" / name for f in folders for name in ("settings.json", "settings.local.json")}
+        files.add(Path.home() / ".claude" / "settings.json")
+        files.add(Path.home() / ".claude" / "settings.local.json")
+        return sorted(p for p in files if p.exists())
+
+    def test_hooks_registered(self):
+        s = json.loads((ROOT / ".claude" / "settings.json").read_text(encoding="utf-8"))
+        pre = s["hooks"]["PreToolUse"]
+        matchers = " ".join(h["matcher"] for h in pre)
+        for tool in ("Bash", "PowerShell", "Read", "Grep", "Edit", "Write"):
+            self.assertIn(tool, matchers)
+        self.assertTrue(any("guard.py" in c["command"] for h in pre for c in h["hooks"]))
+        self.assertTrue(any("stop_tests.py" in c["command"] for h in s["hooks"]["Stop"] for c in h["hooks"]))
+        deny = " ".join(s["permissions"]["deny"])
+        for word in (".env", "reader.env", "pgpass.conf"):
+            self.assertIn(word, deny)
+
+    def test_no_settings_file_undoes_blocks(self):
+        for path in self.settings_files():
+            with self.subTest(path=str(path)):
+                s = json.loads(path.read_text(encoding="utf-8"))
+                self.assertFalse(s.get("disableAllHooks"), "훅을 끄는 설정")
+                allow = " ".join((s.get("permissions") or {}).get("allow") or []).lower()
+                for word in self.SECRET_WORDS:
+                    self.assertNotIn(word, allow, "비밀 파일을 허용하는 규칙")
+                self.assertNotIn("Bash(ssh", allow)
+                if path.name == "settings.local.json":
+                    self.assertNotIn("hooks", s, "local 설정이 훅을 바꿈")
+
+    def test_log_is_not_committed(self):
+        r = subprocess.run(["git", "check-ignore", ".claude/harness.log", ".claude/hooks/state.json"],
+                           cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(len(r.stdout.split()), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

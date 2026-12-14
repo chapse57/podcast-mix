@@ -1,0 +1,27 @@
+# 팟캐스트 믹스 MCP 서버
+
+MCP(Model Context Protocol, Claude 앱이 바깥 도구를 부르는 약속)로 Claude 데스크톱 앱에 검색 도구를 붙인다.
+
+- 도구 1개 `search_episodes(query, limit=5)`: `query`는 영어 문장, `limit`은 1~10
+- 한국어 질문은 Claude 앱이 영어로 바꿔 넘긴다. 도구는 후보만 돌려주고, 답은 Claude 앱이 만든다
+- 검색: e5 + 거르기 v2. `search.py 문장 --model e5 --lang en --filter`와 순서가 같다(시험으로 확인)
+- 돌려주는 것: 채널, 제목, 쇼노트 앞부분 300자(홍보·링크 문장 뺀 것), 에피소드 링크(Apple 팟캐스트), 유사도
+- DB는 읽기 전용 계정 `podcast_reader`로만, 세션도 읽기 전용. `mix.eval_runs` 기록도 하지 않는다
+
+## 앱에 등록 (main에 합친 뒤, 원래 폴더 기준)
+
+1. 컨테이너 `podcast-dev-db`가 떠 있어야 한다
+2. Claude 데스크톱 앱 → 설정 → 개발자 → 설정 편집(Edit Config). `claude_desktop_config.json`이 열린다
+3. `claude_desktop_config.example.json`의 `"podcast-mix": {...}`를 그 파일의 `mcpServers` 안에 넣는다
+   (`mcpServers`가 이미 있으면 그 안에 한 항목으로 더한다. 파일을 통째로 바꾸지 않는다)
+4. 앱을 완전히 끄고(트레이 아이콘에서 종료) 다시 켠다. 도구 목록에 `search_episodes`가 보이면 된다
+5. 첫 질문은 모델을 올리느라 20초쯤 걸릴 수 있다(서버가 켜질 때 미리 올려 둔다)
+
+비밀번호는 `%APPDATA%\postgresql\pgpass.conf`의 `podcast_reader` 줄을 libpq가 찾는다. 설정 조각에 넣지 않는다.
+
+## 직접 확인
+
+```powershell
+cd C:\Users\PC\podcast-dev
+.venv\Scripts\python -m unittest -v tests.test_mcp
+```
