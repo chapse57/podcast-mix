@@ -79,6 +79,7 @@ create table if not exists mix.eval_runs (
     episode_id  bigint not null,
     similarity  real,                     -- app 은 비어 있다 (앱이 보여 준 순서만 안다)
     filtered    boolean not null default false,  -- 검색 거르기(textfilter.py)를 썼는가
+    measured    boolean,                  -- app 만: 측정용인가. false = 측정용 아님(지우지 않고 표시만). ko/en 은 비움
     unique (run_id, rank)
 );
 alter table mix.eval_runs add column if not exists filtered boolean not null default false;
@@ -97,7 +98,7 @@ def is_old_judgment_schema(conn):
                              and column_name = 'question')""").fetchone()[0]
 
 
-def _has_column(conn, table, column):
+def has_column(conn, table, column):
     return conn.execute("""select exists (select 1 from information_schema.columns
                            where table_schema = 'mix' and table_name = %s and column_name = %s)""",
                         (table, column)).fetchone()[0]
@@ -128,18 +129,18 @@ def ensure_schema(conn):
         raise RuntimeError("mix.judgments 가 옛 구조(질문 문장 단위). migrate_question_no.py 를 먼저 돌릴 것")
     with conn.transaction():
         if conn.execute("select to_regclass('mix.judgments')").fetchone()[0] and \
-                not _has_column(conn, "judgments", "judge"):
+                not has_column(conn, "judgments", "judge"):
             _add_judge_column(conn)
         conn.execute(SCHEMA_SQL)
 
 
 def has_app_mode(conn):
-    """eval_runs 가 query_mode 'app' 과 빈 similarity 를 받는가 (migrate_app_mode.py 를 돌렸는가)."""
+    """eval_runs 가 query_mode 'app', 빈 similarity, measured 칸을 받는가 (migrate_app_mode.py 를 돌렸는가)."""
     row = conn.execute("""select pg_get_constraintdef(c.oid), a.attnotnull
                           from pg_constraint c join pg_attribute a on a.attrelid = c.conrelid
                           where c.conrelid = 'mix.eval_runs'::regclass and c.conname = 'eval_runs_query_mode_check'
                             and a.attname = 'similarity'""").fetchone()
-    return row is not None and "'app'" in row[0] and not row[1]
+    return row is not None and "'app'" in row[0] and not row[1] and has_column(conn, "eval_runs", "measured")
 
 
 def latest_snapshot_id(conn):

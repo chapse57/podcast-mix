@@ -2,7 +2,8 @@
 
 - query_mode 에 'app' 허용 (ko, en, app)
 - similarity 를 비워 둘 수 있게 (앱은 고른 순서만 보여 준다)
-지우거나 바꾸는 줄은 없다. 앞뒤로 줄 수·내용 요약을 비교해 다르면 되돌린다.
+- measured 칸(앱 답이 측정용인가). 이미 들어 있던 앱 답은 측정용 아님(false)으로 표시한다
+지우는 줄은 없다. 바꾸는 것은 이미 있던 앱 답의 measured 표시뿐. 앞뒤로 줄 수·내용 요약을 비교해 다르면 되돌린다.
 
 사용: .venv\\Scripts\\python migrate_app_mode.py [--db podcast]
 """
@@ -29,6 +30,8 @@ def migrate(conn):
             alter table mix.eval_runs add constraint eval_runs_query_mode_check
                 check (query_mode in ('ko', 'en', 'app'));
             alter table mix.eval_runs alter column similarity drop not null;
+            alter table mix.eval_runs add column if not exists measured boolean;
+            update mix.eval_runs set measured = false where query_mode = 'app' and measured is null;
         """)
         if conn.execute(DIGEST).fetchone() != before or not mixdb.has_app_mode(conn):
             raise RuntimeError("eval_runs 가 달라짐 — 되돌림")
@@ -40,7 +43,7 @@ def main(argv=None):
     ap.add_argument("--db", default="podcast")
     args = ap.parse_args(argv)
     with mixdb.connect(args.db) as conn:
-        print("바꿈: query_mode 에 app, similarity 빈칸 허용" if migrate(conn) else "이미 되어 있음")
+        print("바꿈: query_mode 에 app, similarity 빈칸 허용, measured 칸 (있던 앱 답은 측정용 아님)" if migrate(conn) else "이미 되어 있음")
     return 0
 
 

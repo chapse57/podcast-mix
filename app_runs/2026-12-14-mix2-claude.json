@@ -1,0 +1,14 @@
+[
+ {"question_no": 1, "episode_id": 1000712187088, "score": 2, "note": "좋은 장기 파트너 알아보고 찾는 법, 연애 조언이 중심"},
+ {"question_no": 1, "episode_id": 1000713425928, "score": 2, "note": "청취자 질문에 답함: 이혼 뒤 연애, 썸 관계, 애도 중 연애 조언"},
+ {"question_no": 1, "episode_id": 1000762532708, "score": 2, "note": "청취자 사연, 연인에게 변화를 부탁하는 대화법 조언"},
+ {"question_no": 1, "episode_id": 1000719600353, "score": 2, "note": "청취자 사연, 남편과 대화 방식 차이를 다루는 관계 조언"},
+ {"question_no": 2, "episode_id": 1000479085382, "score": 2, "note": "클린 코미디 팟캐스트, 코미디언과 정원·유령·패스트푸드 우스개 수다"},
+ {"question_no": 2, "episode_id": 1000640238287, "score": 2, "note": "Dry Bar 코미디 팟캐스트, 코미디언과 가벼운 잡담 주제들. 쇼노트는 짧지만 내용 있음"},
+ {"question_no": 2, "episode_id": 1000778981113, "score": 1, "ask_jinwoo": true, "note": "Morbid(트루크라임·공포 쇼)의 청취자 휴가 썰. '오싹하면서 깔깔 웃긴' 이야기라 웃긴 쪽이면 2, 오싹한 쪽이 무거우면 0"},
+ {"question_no": 3, "episode_id": 1000636643892, "score": 2, "note": "'게으름' 극복 딥다이브, 졸업 뒤 의욕 유지 질문까지 직접 다룸"},
+ {"question_no": 3, "episode_id": 1000665133445, "score": 2, "note": "번아웃으로 벽에 부딪혔을 때 회복하는 여섯 단계, 직접 다룸"},
+ {"question_no": 3, "episode_id": 1000708678843, "score": 1, "note": "과부하·집중 위해 덜 하기(미니멀리즘). 의욕을 직접보다 간접적으로 다룸"},
+ {"question_no": 3, "episode_id": 1000681810519, "score": 2, "note": "길에서 벗어났을 때 돌아오는 법, 동기 유지하는 법을 주제로 다룸"},
+ {"question_no": 3, "episode_id": 1000732299029, "score": 2, "note": "번아웃·성취 뒤 공허함에서 벗어나 습관을 다시 세우는 이야기, 회복을 직접 다룸"}
+]

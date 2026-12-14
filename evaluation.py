@@ -123,10 +123,11 @@ def search_with_vector(conn, spec, qvec, question, top=5, mode="ko", question_no
 APP = "app"
 
 
-def record_app_run(conn, spec, question_no, question, picks, filter_version=None, ran_at=None):
+def record_app_run(conn, spec, question_no, question, picks, filter_version=None, ran_at=None, measured=False):
     """Claude 앱(MCP)이 고른 답을 실행 하나로 남긴다. picks: [(앱이 보여 준 순위, episode_id)].
     못 찾은 답은 빼고 넘기므로 순위에 빈자리가 있을 수 있다. similarity 는 비운다.
     앱의 검색 도구는 늘 거르기를 쓰므로 filtered = true, filter_version = 지금 판(또는 준 값).
+    measured 면 측정용으로 넣고, 같은 질문의 이전 앱 답은 측정용 아님으로 표시한다(지우지 않음).
     migrate_app_mode.py 를 먼저 돌려야 한다. run_id 를 돌려준다."""
     if not mixdb.has_app_mode(conn):
         raise SystemExit("mix.eval_runs 가 아직 앱 답을 받지 못함. 진우가 먼저: "
@@ -137,11 +138,15 @@ def record_app_run(conn, spec, question_no, question, picks, filter_version=None
     snap = mixdb.latest_snapshot_id(conn)
     fv = filter_version or textfilter.VERSION
     with conn.transaction(), conn.cursor() as cur:
+        if measured:
+            cur.execute("""update mix.eval_runs set measured = false
+                           where query_mode = %s and question_no = %s and measured is distinct from false""",
+                        (APP, question_no))
         cur.executemany(
             """insert into mix.eval_runs (run_id, ran_at, snapshot_id, model, question_no, query_mode, question,
-                                          rank, episode_id, similarity, filtered, filter_version)
-               values (%s, coalesce(%s, now()), %s, %s, %s, %s, %s, %s, %s, null, true, %s)""",
-            [(run_id, ran_at, snap, spec.hf_name, question_no, APP, question, rank, eid, fv)
+                                          rank, episode_id, similarity, filtered, filter_version, measured)
+               values (%s, coalesce(%s, now()), %s, %s, %s, %s, %s, %s, %s, null, true, %s, %s)""",
+            [(run_id, ran_at, snap, spec.hf_name, question_no, APP, question, rank, eid, fv, bool(measured))
              for rank, eid in picks])
     return run_id
 
@@ -163,6 +168,11 @@ def latest_filtered_runs(conn, model):
     return [r[0] for r in conn.execute(LATEST_FILTERED_RUNS_SQL, {"model": model, "cur": textfilter.VERSION})]
 
 
+def measured_col(conn):
+    """eval_runs.measured 를 SQL 에 쓰는 글. 앱 이전 전 DB 에는 칸이 없다(그때는 앱 답도 없다)."""
+    return "r.measured" if mixdb.has_column(conn, "eval_runs", "measured") else "null::boolean"
+
+
 JINWOO, CLAUDE = "jinwoo", "claude"
 
 # 실행 줄 r 에 붙는 '쓰는 판정': 먼저 쓸 판정자(기본 진우)의 판정이 있으면 그것, 없으면 다른 판정자 것.
@@ -181,7 +191,8 @@ def pending_judgments(conn, latest_model=None, judge=None, model=None, plain_or_
     latest_model 을 주면 그 모델의 최근 거르기 실행(질문×방식마다 하나)에 나온 것만.
     judge 를 주면 그 판정자의 판정이 없는 것, 안 주면 누구의 판정도 없는 것.
     model 을 주면 그 모델 실행만, plain_or_current 면 거르기 없음·지금 판 거르기 실행만.
-    mode 를 주면 그 방식(ko/en/app) 실행에 나온 것만."""
+    mode 를 주면 그 방식(ko/en/app) 실행에 나온 것만.
+    app 실행은 어느 경우든 측정용(measured)의 상위 TOP_FOR_REPORT 개만 (측정용 아님·6위 밑은 채점 안 함)."""
     return conn.execute(
         f"""select r.question_no, r.episode_id from mix.eval_runs r
            where r.question_no is not null
@@ -189,6 +200,7 @@ def pending_judgments(conn, latest_model=None, judge=None, model=None, plain_or_
              and (%(latest)s::text is null or r.run_id in ({LATEST_FILTERED_RUNS_SQL.replace('%(model)s', '%(latest)s')}))
              and (%(model)s::text is null or r.model = %(model)s)
              and (%(mode)s::text is null or r.query_mode = %(mode)s)
+             and (r.query_mode <> 'app' or ({measured_col(conn)} and r.rank <= %(top)s))
              and (not %(poc)s or (r.filter_version is null and not r.filtered) or r.filter_version = %(cur)s)
              and not exists (select 1 from mix.judgments j
                              where j.question_no = r.question_no and j.episode_id = r.episode_id
@@ -196,7 +208,7 @@ def pending_judgments(conn, latest_model=None, judge=None, model=None, plain_or_
            group by r.question_no, r.episode_id
            order by min(r.id)""",
         {"cur": textfilter.VERSION, "latest": latest_model, "judge": judge, "model": model,
-         "poc": plain_or_current, "mode": mode}).fetchall()
+         "poc": plain_or_current, "mode": mode, "top": TOP_FOR_REPORT}).fetchall()
 
 
 def episode_card(conn, episode_id, chars=400):
@@ -378,6 +390,61 @@ def disagree_loop(conn, ask=input, out=print, rubric=None):
     return changed
 
 
+# claude 가 먼저 매기고, 0점이냐 2점이냐 갈릴 만한 것은 이유 앞에 이 표를 붙여 진우에게 넘긴다
+ASK_TAG = "[진우 확인] "
+
+
+def ask_targets(conn):
+    """claude 가 '진우 확인'으로 넘겼고 진우 판정은 아직 없는 것. 측정용 앱 답 상위 5에 나온 것만.
+    [{question_no, episode_id, show, title, shownote, claude, note}]"""
+    rows = conn.execute(
+        f"""select r.question_no, r.episode_id, coalesce(s.title, '(채널 없음)'), e.title,
+                  coalesce(e.description_text, ''), c.score, c.note
+           from mix.eval_runs r
+           join mix.judgments c on c.question_no = r.question_no and c.episode_id = r.episode_id
+                                and c.judge = 'claude' and c.note like %(tag)s
+           left join public.episodes e on e.episode_id = r.episode_id
+           left join public.shows s on s.trackid = e.show_trackid
+           where r.query_mode = 'app' and {measured_col(conn)} and r.rank <= %(top)s
+             and not exists (select 1 from mix.judgments j where j.judge = 'jinwoo'
+                             and j.question_no = r.question_no and j.episode_id = r.episode_id)
+           group by 1, 2, 3, 4, 5, 6, 7
+           order by min(r.id)""", {"tag": ASK_TAG + "%", "top": TOP_FOR_REPORT}).fetchall()
+    return [{"question_no": no, "episode_id": eid, "show": show, "title": title,
+             "shownote": " ".join(desc.split()), "claude": score, "note": note[len(ASK_TAG):]}
+            for no, eid, show, title, desc, score, note in rows]
+
+
+def ask_loop(conn, ask=input, out=print, rubric=None):
+    """claude 가 넘긴 것만 쇼노트 전문, claude 점수·이유와 함께 보여 주고 진우가 매긴다.
+    0/1/2 = 진우 판정으로 저장, s = 건너뛰기, q = 그만. 저장한 수를 돌려준다."""
+    rubric = rubric or load_rubric()
+    items = ask_targets(conn)
+    if not items:
+        out("진우 확인으로 넘어온 것이 없습니다.")
+        return 0
+    out(f"claude 가 0점·2점이 갈릴 만하다고 넘긴 것 {len(items)}개. 0/1/2 = 진우 점수, s = 건너뛰기, q = 그만")
+    saved = 0
+    for i, it in enumerate(items, 1):
+        no = it["question_no"]
+        out("")
+        out(f"[{i}/{len(items)}] 질문 {rubric.get(no).label}")
+        for line in rubric.criteria(no).splitlines():
+            out(f"  | {line}")
+        out(f"  채널: {it['show']}")
+        out(f"  제목: {it['title']}")
+        out(f"  쇼노트 전문: {it['shownote'] or '(비어 있음)'}")
+        out(f"  claude 점수: {it['claude']}   claude 이유: {it['note']}")
+        ans = _ask(ask, out, "  진우 점수 (0/1/2, s, q)> ", ("0", "1", "2", "s", "q"))
+        if ans == "q":
+            break
+        if ans != "s":
+            save_judgment(conn, no, it["episode_id"], int(ans))
+            saved += 1
+    out(f"이번에 저장 {saved}개, 남은 것 {len(ask_targets(conn))}개")
+    return saved
+
+
 # ---------- 보고 ----------
 
 def verdict(scores):
@@ -397,7 +464,7 @@ def report_rows(conn, top=TOP_FOR_REPORT, first=JINWOO):
     rows = conn.execute(
         f"""select r.run_id, min(r.ran_at), r.model, r.question_no, r.query_mode, bool_or(r.filtered),
                   max(r.filter_version), r.question, array_agg(j.score order by r.rank),
-                  array_agg(j.judge order by r.rank)
+                  array_agg(j.judge order by r.rank), bool_and({measured_col(conn)})
            from mix.eval_runs r
            {EFFECTIVE_JUDGMENT_JOIN}
            where r.rank <= %(top)s
@@ -406,17 +473,17 @@ def report_rows(conn, top=TOP_FOR_REPORT, first=JINWOO):
     return [{"run_id": run_id, "ran_at": ran_at, "model": model, "question_no": no, "mode": mode,
              "filtered": filtered, "filter_version": fv, "question": q, "scores": scores, "judges": judges,
              "verdict": verdict(scores), "unjudged": sum(x is None for x in scores),
-             "by_claude": sum(x == CLAUDE for x in judges)}
-            for run_id, ran_at, model, no, mode, filtered, fv, q, scores, judges in rows]
+             "by_claude": sum(x == CLAUDE for x in judges), "measured": measured}
+            for run_id, ran_at, model, no, mode, filtered, fv, q, scores, judges, measured in rows]
 
 
 def compare_table(rows):
     """(모델, 방식, 거르기 판)별·질문 번호별로 가장 최근 실행의 점수·판정·0점 수·2점 수.
     돌려주는 값: {(model, mode, filter_version): {question_no: {...}}}. filter_version 은 거르기 없으면 None.
-    실제로 실행한 조합만 생긴다. 번호 없는 자유 질문은 뺀다."""
+    실제로 실행한 조합만 생긴다. 번호 없는 자유 질문과 측정용 아닌 앱 답은 뺀다."""
     table = {}
     for r in rows:  # report_rows 는 시각순이라 나중 실행이 덮어쓴다
-        if r["question_no"] is None:
+        if r["question_no"] is None or (r["mode"] == APP and not r.get("measured")):
             continue
         s = r["scores"]
         table.setdefault((r["model"], r["mode"], r["filter_version"]), {})[r["question_no"]] = {

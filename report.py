@@ -2,7 +2,8 @@
 
 기본: 요약 표 하나. 실제로 실행한 (모델, 방식 ko/en, 거르기 판) 조합마다 칸 하나, 질문마다 가장 최근 실행의
      상위 5개 점수·판정·0점 수·2점 수. 옛 판 거르기(v1) 칸은 숨긴다.
-     Claude 앱(MCP) 답을 app_answers.py 로 넣었으면 맨 끝에 '앱' 칸(앱이 보여 준 순서, 못 찾은 답은 빠짐).
+     Claude 앱(MCP) 답을 app_answers.py --measured 로 넣었으면 같은 모델(e5) 칸들 바로 옆에 '앱' 칸
+     (앱이 보여 준 순서, 못 찾은 답은 빠짐, 측정용 아닌 앱 답은 안 씀).
 --all: 옛 판 칸까지, 그리고 실행별 목록, e5 거르기로 상위 5에서 빠진 에피소드 표.
 점수는 진우 판정이 먼저고, 진우 판정이 없는 자리는 claude 판정으로 채우고 * 를 붙인다.
 --judge claude 면 claude 판정을 먼저 쓴다(모델끼리 같은 판정자로 비교할 때).
@@ -48,7 +49,7 @@ def col_name(col):
 
 def print_summary(table, show_old=False):
     cols = [c for c in table if show_old or c[2] is None or c[2] >= textfilter.VERSION]
-    cols.sort(key=lambda c: (c[1] == APP, c[0], c[2] or 0, MODE_ORDER.get(c[1], 9)))  # 앱은 맨 끝, 모델 → 거르기 판 → ko·en
+    cols.sort(key=lambda c: (c[0], c[1] == APP, c[2] or 0, MODE_ORDER.get(c[1], 9)))  # 모델 → (앱은 그 모델 칸 끝) → 거르기 판 → ko·en
     nos = sorted({no for c in cols for no in table[c]})
     print("## 요약 (모델·방식·거르기 조합마다, 질문마다 최근 실행. * = claude 판정)")
     print("| 질문 | " + " | ".join(col_name(c) for c in cols) + " |")
@@ -77,7 +78,8 @@ def print_runs(rows):
     for r in rows:
         no = CIRCLED[r["question_no"] - 1] if r["question_no"] else "자유"
         fv = f"v{r['filter_version']}" if r["filter_version"] else ("거름" if r["filtered"] else "")
-        print(f"| {r['ran_at'].astimezone():%m-%d %H:%M} | {short(r['model'])} | {no} | {r['mode']} "
+        mode = r["mode"] + (" (측정 아님)" if r["mode"] == APP and not r.get("measured") else "")
+        print(f"| {r['ran_at'].astimezone():%m-%d %H:%M} | {short(r['model'])} | {no} | {mode} "
               f"| {fv} | {cell(r['question'])} | {fmt_scores(r['scores'], r['judges'])} "
               f"| {r['verdict']} | {r['unjudged']} |")
 

@@ -1,0 +1,14 @@
+[
+ {"question_no": 1, "time": "2026-12-14T14:53:55+09:00",
+  "note": "podcast mix 2 프로젝트, calls.log 18~19줄. 앱은 6개를 보여 줌, 채점은 앞 5개",
+  "picks": [{"episode_id": 1000712187088}, {"episode_id": 1000713425928}, {"episode_id": 1000668406820},
+            {"episode_id": 1000762532708}, {"episode_id": 1000719600353}, {"episode_id": 1000648235849}]},
+ {"question_no": 2, "time": "2026-12-14T14:54:45+09:00",
+  "note": "podcast mix 2 프로젝트, calls.log 20~22줄. 앱은 4개만 보여 줌",
+  "picks": [{"episode_id": 1000479085382}, {"episode_id": 1000491180982}, {"episode_id": 1000640238287},
+            {"episode_id": 1000778981113}]},
+ {"question_no": 3, "time": "2026-12-14T14:55:40+09:00",
+  "note": "podcast mix 2 프로젝트, calls.log 23~24줄",
+  "picks": [{"episode_id": 1000636643892}, {"episode_id": 1000665133445}, {"episode_id": 1000708678843},
+            {"episode_id": 1000681810519}, {"episode_id": 1000732299029}]}
+]

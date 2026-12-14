@@ -4,16 +4,21 @@
 2. 고른 에피소드가 그 시각 mcp_server/calls.log 검색 결과 안에 있었는지 본다. 없으면 '결과 밖'(앱이 지어냈거나
    검색 말고 다른 데서 가져온 것)
 3. --save 면 mix.eval_runs 에 방식 app 으로 기록한다: 모델 e5, 거르기 v2, 순위 = 앱이 보여 준 순서,
-   문장 = 앱에 넣은 한국어 질문(RUBRIC.md). 같은 질문·같은 순서의 앱 실행이 이미 있으면 다시 넣지 않는다
+   문장 = 앱에 넣은 한국어 질문(RUBRIC.md). 같은 질문·같은 순서의 앱 실행이 이미 있으면 다시 넣지 않는다.
+   --measured 면 측정용으로 넣고, 같은 질문의 이전 앱 답은 측정용 아님으로 표시한다(지우지 않음).
+   채점(judge.py --app, report 앱 칸)은 측정용 앱 답의 상위 5개만 쓴다
 
 답 파일(JSON, UTF-8):
   [{"question_no": 1, "time": "2026-12-14T12:21:00+09:00",      time: 앱이 답한 시각(없어도 됨)
     "picks": [{"title": "...", "channel": "..."}, ...]}, ...]     picks: 앱이 보여 준 순서대로
+  pick 에 "episode_id" 가 있으면 제목 맞추기 없이 그 에피소드로 한다(DB 에 있는지만 본다). 앞에 붙는 "note" 등
+  다른 칸은 읽지 않는다(사람이 보는 메모).
 time 이 있으면 그 시각 앞 WINDOW_MIN 분 ~ 뒤 1분의 calls.log 줄만 본다. 없으면 calls.log 전체.
 
 사용:
   .venv\\Scripts\\python app_answers.py 답.json            맞추기·calls.log 확인만 (DB 에 쓰지 않음)
-  .venv\\Scripts\\python app_answers.py 답.json --save     그리고 mix.eval_runs 에 기록
+  .venv\\Scripts\\python app_answers.py 답.json --save     그리고 mix.eval_runs 에 기록 (측정용 아님)
+  .venv\\Scripts\\python app_answers.py 답.json --save --measured   측정용으로 기록
 """
 
 import argparse
@@ -54,6 +59,12 @@ class Catalog:
         self.rows = [(eid, norm(t), norm(s), t, s) for eid, t, s in conn.execute(
             """select e.episode_id, e.title, coalesce(s.title, '') from public.episodes e
                left join public.shows s on s.trackid = e.show_trackid""")]
+
+    def by_id(self, episode_id):
+        """(제목, 채널) 또는 None."""
+        if not hasattr(self, "_ids"):
+            self._ids = {r[0]: (r[3], r[4]) for r in self.rows}
+        return self._ids.get(episode_id)
 
     def match(self, title, channel=None, prefer=()):
         """(episode_id 또는 None, 설명). prefer: calls.log 에 나온 episode_id 들(같은 제목이 여럿일 때 고르는 데 씀)."""
@@ -119,7 +130,8 @@ def load_answers(path):
         if when is not None and when.tzinfo is None:
             when = when.astimezone()
         answers.append({"question_no": int(a["question_no"]), "time": when,
-                        "picks": [(p["title"], p.get("channel")) for p in a["picks"]]})
+                        "picks": [(p.get("title"), p.get("channel"), int(p["episode_id"]) if p.get("episode_id")
+                                   else None) for p in a["picks"]]})
     return answers
 
 
@@ -128,8 +140,14 @@ def check_answer(catalog, answer, log_entries):
     window = log_window(log_entries, answer["time"])
     prefer = {eid for _, _, ranks in window for eid in ranks}
     out = []
-    for rank, (title, channel) in enumerate(answer["picks"], 1):
-        eid, how = catalog.match(title, channel, prefer)
+    for rank, (title, channel, *given) in enumerate(answer["picks"], 1):
+        given = given[0] if given else None
+        if given is not None:
+            found = catalog.by_id(given)
+            eid, how = (given, "episode_id 직접") if found else (None, "DB 에 그 episode_id 가 없음")
+            title, channel = found or (title or "", channel)
+        else:
+            eid, how = catalog.match(title, channel, prefer)
         out.append({"rank": rank, "title": title, "channel": channel, "episode_id": eid, "how": how,
                     "seen": seen_in(window, eid) if eid else []})
     return out
@@ -147,7 +165,7 @@ def already_saved(conn, spec, question_no, episode_ids):
     return False
 
 
-def run(conn, answers, log_entries, save=False, out=print, rubric=None):
+def run(conn, answers, log_entries, save=False, out=print, rubric=None, measured=False):
     """돌려주는 값: {'unmatched': 못 찾은 수, 'outside': 결과 밖 수, 'saved': 기록한 실행 수, 'pending': ...}"""
     rubric = rubric or load_rubric()
     spec = get_spec(MODEL)
@@ -170,7 +188,8 @@ def run(conn, answers, log_entries, save=False, out=print, rubric=None):
             else:
                 stats["outside"] += 1
                 log = "**결과 밖**"
-            out(f"| {c['rank']} | {c['channel'] or ''} | {c['title']} | {c['episode_id'] or '못 찾음'} "
+            channel, title = (str(x or "").replace("|", "\\|") for x in (c["channel"], c["title"]))
+            out(f"| {c['rank']} | {channel} | {title} | {c['episode_id'] or '못 찾음'} "
                 f"| {c['how']} | {log} |")
         picks = [(c["rank"], c["episode_id"]) for c in checked if c["episode_id"] is not None]
         if not save:
@@ -181,9 +200,10 @@ def run(conn, answers, log_entries, save=False, out=print, rubric=None):
             stats["skipped"] += 1
             out("기록 안 함: 같은 앱 답이 이미 있음")
         else:
-            record_app_run(conn, spec, q.no, q.ko, picks, FILTER_VERSION, a["time"])
+            record_app_run(conn, spec, q.no, q.ko, picks, FILTER_VERSION, a["time"], measured=measured)
             stats["saved"] += 1
-            out(f"기록함: {len(picks)}개 (방식 app, {spec.key}, 거르기 v{FILTER_VERSION})")
+            out(f"기록함: {len(picks)}개 (방식 app, {spec.key}, 거르기 v{FILTER_VERSION}, "
+                + ("측정용, 이 질문의 이전 앱 답은 측정용 아님으로 표시)" if measured else "측정용 아님)"))
     out("")
     out(f"못 찾음 {stats['unmatched']}개, calls.log 결과 밖 {stats['outside']}개, "
         f"기록 {stats['saved']}개 실행" + (f", 이미 있어 건너뜀 {stats['skipped']}개" if stats["skipped"] else ""))
@@ -194,14 +214,18 @@ def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("answers", help="앱 답 JSON 파일")
     ap.add_argument("--save", action="store_true", help="mix.eval_runs 에 방식 app 으로 기록")
+    ap.add_argument("--measured", action="store_true",
+                    help="측정용으로 기록 (같은 질문의 이전 앱 답은 측정용 아님으로 표시)")
     ap.add_argument("--log", default=str(calllog.default_path()), help="calls.log 위치")
     ap.add_argument("--db", default="podcast")
     args = ap.parse_args(argv)
     with mixdb.connect(args.db) as conn:
-        run(conn, load_answers(args.answers), read_log(args.log), save=args.save)
+        if args.measured and not args.save:
+            ap.error("--measured 는 --save 와 함께")
+        run(conn, load_answers(args.answers), read_log(args.log), save=args.save, measured=args.measured)
         if args.save:
             n = len(pending_judgments(conn, mode=APP))
-            print(f"앱 답 중 미판정 {n}개" + (" → .venv\\Scripts\\python judge.py --app" if n else ""))
+            print(f"측정용 앱 답(상위 5) 중 미판정 {n}개")
     return 0
 
 

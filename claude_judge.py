@@ -5,11 +5,14 @@
               점수는 넣지 않는다(진우 점수를 보기 전에 매기려고).
   2) Claude Code 가 카드를 읽고 RUBRIC.md 기준으로 [{question_no, episode_id, score, note}] JSON 을 쓴다.
   3) save   : 그 JSON 을 judge='claude' 로 저장한다. 진우 판정은 건드리지 않는다.
+              "ask_jinwoo": true 인 것(0점·2점이 갈릴 만한 것)은 이유 앞에 '[진우 확인]' 을 붙여
+              judge.py --ask 로 진우에게 넘긴다.
   4) compare: 진우·claude 둘 다 매긴 것의 일치율과 어긋난 목록.
 
 사용:
   .venv\\Scripts\\python claude_judge.py cards verify 파일.json   진우가 매긴 것 중 claude 판정이 없는 것
   .venv\\Scripts\\python claude_judge.py cards qwen 파일.json     Qwen 거르기 없음·지금 판 거르기 실행의 미판정
+  .venv\\Scripts\\python claude_judge.py cards app 파일.json      측정용 앱 답 상위 5의 미판정
   .venv\\Scripts\\python claude_judge.py save 파일.json
   .venv\\Scripts\\python claude_judge.py compare
 """
@@ -21,7 +24,8 @@ from pathlib import Path
 
 import mixdb
 from embedding import MODELS
-from evaluation import CIRCLED, CLAUDE, JINWOO, episode_card, load_rubric, pending_judgments, save_judgment
+from evaluation import (APP, ASK_TAG, CIRCLED, CLAUDE, JINWOO, episode_card, load_rubric, pending_judgments,
+                        save_judgment)
 
 
 def verify_targets(conn):
@@ -54,7 +58,8 @@ def make_cards(conn, targets, rubric=None):
 
 
 def save_claude(conn, items):
-    """[{question_no, episode_id, score, note}] 를 claude 판정으로 저장. 저장한 수."""
+    """[{question_no, episode_id, score, note, ask_jinwoo?}] 를 claude 판정으로 저장. 저장한 수.
+    ask_jinwoo 가 참이면 이유 앞에 ASK_TAG 를 붙인다(judge.py --ask 로 진우에게 넘김)."""
     known = {tuple(r) for r in conn.execute(
         "select distinct question_no, episode_id from mix.eval_runs where question_no is not null")}
     n = 0
@@ -65,7 +70,8 @@ def save_claude(conn, items):
                 raise ValueError(f"검색 기록에 없는 (번호, 에피소드): {key}")
             if it["score"] not in (0, 1, 2) or not str(it.get("note") or "").strip():
                 raise ValueError(f"점수(0/1/2)와 이유가 필요함: {it}")
-            save_judgment(conn, key[0], key[1], it["score"], judge=CLAUDE, note=it["note"].strip())
+            note = (ASK_TAG if it.get("ask_jinwoo") else "") + it["note"].strip()
+            save_judgment(conn, key[0], key[1], it["score"], judge=CLAUDE, note=note)
             n += 1
     return n
 
@@ -94,7 +100,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("cards")
-    c.add_argument("which", choices=["verify", "qwen"])
+    c.add_argument("which", choices=["verify", "qwen", "app"])
     c.add_argument("out")
     s = sub.add_parser("save")
     s.add_argument("path")
@@ -104,7 +110,8 @@ def main(argv=None):
     with mixdb.connect() as conn:
         mixdb.ensure_schema(conn)
         if args.cmd == "cards":
-            targets = verify_targets(conn) if args.which == "verify" else qwen_targets(conn)
+            targets = {"verify": verify_targets, "qwen": qwen_targets,
+                       "app": lambda c: pending_judgments(c, mode=APP)}[args.which](conn)
             cards = make_cards(conn, targets)
             Path(args.out).write_text(json.dumps(cards, ensure_ascii=False, indent=1), encoding="utf-8")
             print(f"카드 {len(cards)}개 → {args.out}")
