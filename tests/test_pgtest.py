@@ -23,8 +23,14 @@ def test_db_of(value):
 class TestDbNameTests(unittest.TestCase):
 
     def test_default(self):
-        self.assertEqual(test_db_of(None)[:2], (0, "podcast_test podcast_test-x.dump"))
-        self.assertEqual(test_db_of("")[:2], (0, "podcast_test podcast_test-x.dump"))
+        for value in (None, ""):
+            with self.subTest(value=value):
+                rc, out, err = test_db_of(value)
+                if (ROOT / ".git").is_file():  # worktree: 기본값(원래 폴더의 podcast_test)은 막아야 함
+                    self.assertNotEqual(rc, 0)
+                    self.assertIn("worktree 에서는 PODCAST_TEST_DB", err)
+                else:
+                    self.assertEqual((rc, out), (0, "podcast_test podcast_test-x.dump"))
 
     def test_agent_names(self):
         for name in ("podcast_test_mcp", "podcast_test_harness"):
