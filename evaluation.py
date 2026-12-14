@@ -120,6 +120,32 @@ def search_with_vector(conn, spec, qvec, question, top=5, mode="ko", question_no
     return run_id, [(rank, *row) for rank, row in enumerate(rows, 1)]
 
 
+APP = "app"
+
+
+def record_app_run(conn, spec, question_no, question, picks, filter_version=None, ran_at=None):
+    """Claude 앱(MCP)이 고른 답을 실행 하나로 남긴다. picks: [(앱이 보여 준 순위, episode_id)].
+    못 찾은 답은 빼고 넘기므로 순위에 빈자리가 있을 수 있다. similarity 는 비운다.
+    앱의 검색 도구는 늘 거르기를 쓰므로 filtered = true, filter_version = 지금 판(또는 준 값).
+    migrate_app_mode.py 를 먼저 돌려야 한다. run_id 를 돌려준다."""
+    if not mixdb.has_app_mode(conn):
+        raise SystemExit("mix.eval_runs 가 아직 앱 답을 받지 못함. 진우가 먼저: "
+                         ".venv\\Scripts\\python migrate_app_mode.py")
+    if not picks:
+        raise ValueError("기록할 답이 없음")
+    run_id = uuid.uuid4()
+    snap = mixdb.latest_snapshot_id(conn)
+    fv = filter_version or textfilter.VERSION
+    with conn.transaction(), conn.cursor() as cur:
+        cur.executemany(
+            """insert into mix.eval_runs (run_id, ran_at, snapshot_id, model, question_no, query_mode, question,
+                                          rank, episode_id, similarity, filtered, filter_version)
+               values (%s, coalesce(%s, now()), %s, %s, %s, %s, %s, %s, %s, null, true, %s)""",
+            [(run_id, ran_at, snap, spec.hf_name, question_no, APP, question, rank, eid, fv)
+             for rank, eid in picks])
+    return run_id
+
+
 # ---------- 판정 ----------
 
 LATEST_FILTERED_RUNS_SQL = """
@@ -148,19 +174,21 @@ left join lateral (select jj.score, jj.judge from mix.judgments jj
 """
 
 
-def pending_judgments(conn, latest_model=None, judge=None, model=None, plain_or_current=False):
+def pending_judgments(conn, latest_model=None, judge=None, model=None, plain_or_current=False, mode=None):
     """eval_runs 에 나왔지만 판정이 없는 (질문 번호, episode_id). 처음 나온 순서대로, 겹치면 한 번만.
     ko 로 나왔든 en 으로 나왔든 같은 번호·에피소드는 하나로 친다.
     옛 판 거르기(filter_version < 지금 판) 실행은 뺀다.
     latest_model 을 주면 그 모델의 최근 거르기 실행(질문×방식마다 하나)에 나온 것만.
     judge 를 주면 그 판정자의 판정이 없는 것, 안 주면 누구의 판정도 없는 것.
-    model 을 주면 그 모델 실행만, plain_or_current 면 거르기 없음·지금 판 거르기 실행만."""
+    model 을 주면 그 모델 실행만, plain_or_current 면 거르기 없음·지금 판 거르기 실행만.
+    mode 를 주면 그 방식(ko/en/app) 실행에 나온 것만."""
     return conn.execute(
         f"""select r.question_no, r.episode_id from mix.eval_runs r
            where r.question_no is not null
              and (r.filter_version is null or r.filter_version >= %(cur)s)
              and (%(latest)s::text is null or r.run_id in ({LATEST_FILTERED_RUNS_SQL.replace('%(model)s', '%(latest)s')}))
              and (%(model)s::text is null or r.model = %(model)s)
+             and (%(mode)s::text is null or r.query_mode = %(mode)s)
              and (not %(poc)s or (r.filter_version is null and not r.filtered) or r.filter_version = %(cur)s)
              and not exists (select 1 from mix.judgments j
                              where j.question_no = r.question_no and j.episode_id = r.episode_id
@@ -168,7 +196,7 @@ def pending_judgments(conn, latest_model=None, judge=None, model=None, plain_or_
            group by r.question_no, r.episode_id
            order by min(r.id)""",
         {"cur": textfilter.VERSION, "latest": latest_model, "judge": judge, "model": model,
-         "poc": plain_or_current}).fetchall()
+         "poc": plain_or_current, "mode": mode}).fetchall()
 
 
 def episode_card(conn, episode_id, chars=400):
@@ -231,15 +259,16 @@ def _ask(ask, out, prompt, allowed):
         out(f"  {', '.join(a if a else 'Enter' for a in allowed)} 중 하나")
 
 
-def judge_loop(conn, ask=input, out=print, rubric=None, latest_model=None):
+def judge_loop(conn, ask=input, out=print, rubric=None, latest_model=None, mode=None):
     """하나씩 기준과 함께 보여 주고 0/1/2 를 받아 바로 저장한다(autocommit). 저장한 수를 돌려준다.
     RUBRIC.md 에 기준이 없는 번호와 번호 없는 자유 질문은 묻지 않는다(기준부터 적는다).
-    latest_model 을 주면 그 모델의 최근 거르기 실행에 나온 것만 묻는다."""
+    latest_model 을 주면 그 모델의 최근 거르기 실행에 나온 것만 묻는다.
+    mode 를 주면(예: 'app') 그 방식 실행에 나온 것만 묻는다. 이미 판정한 것은 어느 경우든 다시 묻지 않는다."""
     rubric = rubric or load_rubric()
     free = conn.execute("select count(distinct run_id) from mix.eval_runs where question_no is null").fetchone()[0]
     if free:
         out(f"기준 없는 자유 질문 검색 {free}개는 판정하지 않음 (RUBRIC.md 에 기준부터 적을 것)")
-    todo = pending_judgments(conn, latest_model)
+    todo = pending_judgments(conn, latest_model, mode=mode)
     for no in sorted({no for no, _ in todo if rubric.find(no) is None}):
         out(f"기준 없음 — RUBRIC.md 에 {no}번이 없어 건너뜀")
     todo = [(no, e) for no, e in todo if rubric.find(no) is not None]
@@ -247,6 +276,8 @@ def judge_loop(conn, ask=input, out=print, rubric=None, latest_model=None):
         out("판정할 것이 없습니다.")
         return 0
     scope = f"{latest_model.split('/')[-1]} 최근 거르기 실행" if latest_model else "전체"
+    if mode:
+        scope += " · 앱 답" if mode == APP else f" · {mode}"
     counts = {no: sum(1 for n, _ in todo if n == no) for no in sorted({n for n, _ in todo})}
     out(f"판정할 것 ({scope}) {len(todo)}개: " + ", ".join(f"{CIRCLED[no - 1]} {n}개" for no, n in counts.items()))
     out("0/1/2 = 점수(기준 참고), s = 건너뛰기, q = 그만")
@@ -263,7 +294,7 @@ def judge_loop(conn, ask=input, out=print, rubric=None, latest_model=None):
         if ans != "s":
             save_judgment(conn, no, eid, int(ans))
             saved += 1
-    out(f"이번에 저장 {saved}개, 남은 것 {len(pending_judgments(conn, latest_model))}개")
+    out(f"이번에 저장 {saved}개, 남은 것 {len(pending_judgments(conn, latest_model, mode=mode))}개")
     return saved
 
 

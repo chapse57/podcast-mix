@@ -73,11 +73,11 @@ create table if not exists mix.eval_runs (
     snapshot_id bigint not null references mix.snapshots(id),
     model       text not null,
     question_no smallint check (question_no >= 1),  -- RUBRIC.md 번호. 없으면 기준 없는 자유 질문(판정 안 함)
-    query_mode  text not null check (query_mode in ('ko', 'en')),
-    question    text not null,            -- 실제 보낸 문장
+    query_mode  text not null check (query_mode in ('ko', 'en', 'app')),  -- app: Claude 앱(MCP)이 고른 답
+    question    text not null,            -- 실제 보낸 문장 (app 은 앱에 넣은 한국어 질문)
     rank        int  not null check (rank >= 1),
     episode_id  bigint not null,
-    similarity  real not null,
+    similarity  real,                     -- app 은 비어 있다 (앱이 보여 준 순서만 안다)
     filtered    boolean not null default false,  -- 검색 거르기(textfilter.py)를 썼는가
     unique (run_id, rank)
 );
@@ -131,6 +131,15 @@ def ensure_schema(conn):
                 not _has_column(conn, "judgments", "judge"):
             _add_judge_column(conn)
         conn.execute(SCHEMA_SQL)
+
+
+def has_app_mode(conn):
+    """eval_runs 가 query_mode 'app' 과 빈 similarity 를 받는가 (migrate_app_mode.py 를 돌렸는가)."""
+    row = conn.execute("""select pg_get_constraintdef(c.oid), a.attnotnull
+                          from pg_constraint c join pg_attribute a on a.attrelid = c.conrelid
+                          where c.conrelid = 'mix.eval_runs'::regclass and c.conname = 'eval_runs_query_mode_check'
+                            and a.attname = 'similarity'""").fetchone()
+    return row is not None and "'app'" in row[0] and not row[1]
 
 
 def latest_snapshot_id(conn):

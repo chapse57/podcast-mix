@@ -6,6 +6,7 @@
 사용:
   .venv\\Scripts\\python judge.py                       판정 안 된 것 매기기
   .venv\\Scripts\\python judge.py --latest-filtered e5  e5 최근 거르기 검색(질문×ko/en 마다 하나)에 나온 것만
+  .venv\\Scripts\\python judge.py --app                 Claude 앱 답(app_answers.py 로 넣은 것) 중 미판정만
   .venv\\Scripts\\python judge.py --list                질문 번호 보기 (RUBRIC.md 의 ①②③)
   .venv\\Scripts\\python judge.py --redo 2              2번 질문의 판정을 다시 매기기 (Enter = 그대로)
   .venv\\Scripts\\python judge.py --disagree            0점 여부가 claude 와 갈린 것만, 쇼노트 전문·claude 이유와
@@ -18,7 +19,7 @@ import sys
 
 import mixdb
 from embedding import get_spec
-from evaluation import disagree_loop, judge_loop, load_rubric, redo_loop
+from evaluation import APP, disagree_loop, judge_loop, load_rubric, redo_loop
 
 
 def main(argv=None):
@@ -26,6 +27,7 @@ def main(argv=None):
     ap.add_argument("--redo", type=int, metavar="질문번호")
     ap.add_argument("--list", action="store_true")
     ap.add_argument("--latest-filtered", metavar="모델", help="e5 | qwen: 그 모델의 최근 거르기 검색 결과만 채점")
+    ap.add_argument("--app", action="store_true", help="Claude 앱 답(방식 app) 중 미판정만 채점")
     ap.add_argument("--disagree", action="store_true", help="0점 여부가 claude 와 갈린 것만 다시 매기기")
     args = ap.parse_args(argv)
     rubric = load_rubric()
@@ -41,7 +43,7 @@ def main(argv=None):
             redo_loop(conn, args.redo, rubric=rubric)
         else:
             model = get_spec(args.latest_filtered).hf_name if args.latest_filtered else None
-            judge_loop(conn, rubric=rubric, latest_model=model)
+            judge_loop(conn, rubric=rubric, latest_model=model, mode=APP if args.app else None)
     return 0
 
 
