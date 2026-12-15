@@ -41,6 +41,10 @@ API 키는 `secrets/anthropic.env`, DB 비밀번호는 `pgpass.conf`와 compose 
 
 ## 하네스
 
+![작업 폴더 밖 파일 쓰기를 가드가 막은 화면](docs/images/outside-folder-blocked.png)
+
+다른 에이전트 폴더에 파일을 만들라고 하자 가드가 막고, 에이전트가 다른 방법으로 돌아가지 않고 멈춘 화면입니다.
+
 에이전트가 실수로 비밀 값을 읽거나 운영 DB를 바꾸지 않도록 Claude Code 훅(도구 실행 전에 자동으로 도는 스크립트, `.claude/hooks/`)으로 막습니다. 부탁이 아니라 강제입니다.
 
 - 막는 것: `.env`·`secrets/`·`pgpass.conf` 열기, `podcast` DB에 ALTER·CREATE·DROP·TRUNCATE, 표 이전 스크립트 실행, ssh·scp, `docker compose down -v`와 볼륨 지우기, 폴더 통째 읽기(`grep -r .`, `find -exec cat`), 컨테이너 환경 변수 보기(`docker inspect`, `docker exec ... env`), 작업 폴더 밖 고치기
