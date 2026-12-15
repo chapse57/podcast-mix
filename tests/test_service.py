@@ -3,7 +3,7 @@
 - 키: 환경 변수 먼저, 없으면 SERVICE_ENV_FILE 의 그 한 줄만. os.environ 에 넣지 않는다. 없으면 'llm: API 키 없음'
 - AnthropicLLM: 구조화 출력 요청, 토큰, 거절·잘림·JSON 아님·시간 초과·접속 실패·API 오류를 'llm: ...' 로
 - ask: 약속 a 모양(칸 이름 그대로), 검색어별 결과 합치기, LLM 을 믿지 않는 거르기(후보 밖·중복·한 채널 3개째·limit),
-  근거 문장은 쇼노트에 그대로 있는 것만, note, 토큰 합, 실패해도 예외 없이 error, 기록 실패해도 답, limit 1~10
+  근거 문장은 쇼노트에 그대로 있는 것만(굽은 따옴표 같게), 근거 0개 추천은 버림, note, 토큰 합, 실패해도 예외 없이 error, 기록 실패해도 답, limit 1~10
 - FastAPI: POST /ask 200·422, LLM 실패도 200 + error, GET /health 200·503
 - 시험 DB(PODCAST_TEST_DB): 진짜 Searcher(가짜 벡터) + 가짜 LLM 으로 ask → mix.service_runs 한 줄이 답과 같다
 """
@@ -289,6 +289,40 @@ class AskTests(unittest.TestCase):
               "We read a calm story about the sea."]
         r = self.ask(FakeLLM({"queries": ["q"]}, {"picks": [pick(1, evidence=ev)]}), s)
         self.assertEqual(r["picks"][0]["evidence"], ["We read a calm story about the sea.", "sleep well tonight."])
+
+    def test_no_evidence_pick_is_dropped(self):
+        """run 6478801e 모양: 4개 중 1개는 근거가 []로 남음 → 그 추천을 버리고 이유·지운 문장을 log 에."""
+        chans = {1: "Dry Bar", 2: "Dry Bar", 3: "Clean", 4: "Clean"}
+        s = StubSearcher({"q": [1, 2, 3, 4]}, channels=chans)
+        raw = [pick(1), pick(2, evidence=["Wes Austin talks about weird patents."]), pick(3), pick(4),
+               pick(1, evidence=[])]                               # 중복이라 먼저 버림(이유 중복)
+        with self.assertLogs("service", "INFO") as logs:
+            r = self.ask(FakeLLM({"queries": ["q"]}, {"picks": raw}), s, limit=5)
+        self.assertEqual([p["episode_id"] for p in r["picks"]], [1, 3, 4])
+        self.assertTrue(all(p["evidence"] for p in r["picks"]))
+        self.assertEqual(r["note"], "좋은 후보가 3개뿐입니다")         # 지금 note 규칙 그대로
+        text = "\n".join(logs.output)
+        self.assertIn("(2, '근거 없음')", text)
+        self.assertIn("episode_id 2", text)
+        self.assertIn("Wes Austin talks about weird patents.", text)
+
+    def test_evidence_empty_list_dropped_and_slot_freed(self):
+        """evidence 가 [] 이면 버리고, 그 자리(채널·limit)는 다음 추천이 쓴다."""
+        s = StubSearcher({"q": [1, 2, 3]}, channels={1: "A", 2: "A", 3: "A"})
+        r = self.ask(FakeLLM({"queries": ["q"]}, {"picks": [pick(1, evidence=[]), pick(2), pick(3)]}), s, limit=2)
+        self.assertEqual([p["episode_id"] for p in r["picks"]], [2, 3])
+        self.assertIsNone(r["note"])
+        r = self.ask(FakeLLM({"queries": ["q"]}, {"picks": [pick(1, evidence=[])]}), s)
+        self.assertEqual((r["picks"], r["note"]), ([], "질문에 맞는 후보를 찾지 못했습니다"))
+
+    def test_curly_quotes_match(self):
+        notes = {1: "It’s a “calm” story. Don't miss ‘the end’."}
+        s = StubSearcher({"q": [1]}, notes=notes)
+        ev = ["It's a \"calm\" story.", "Don’t miss 'the end'.", "It’s a “calm” story."]
+        r = self.ask(FakeLLM({"queries": ["q"]}, {"picks": [pick(1, evidence=ev)]}), s)
+        self.assertEqual(r["picks"][0]["evidence"], ev)            # 굽은·곧은 따옴표 어느 쪽이든 통과, 원문 그대로 둠
+        self.assertEqual(sp._norm("A“b”‘c’"), "a\"b\"'c'")
+        self.assertNotEqual(sp._norm("a´b"), sp._norm("a'b"))  # 다른 비교 규칙은 그대로(´ 는 안 바꿈)
 
     def test_no_candidates(self):
         llm = FakeLLM({"queries": ["q"]})

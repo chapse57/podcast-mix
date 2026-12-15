@@ -5,7 +5,8 @@
 2. 검색어마다 mcp_server.searcher 로 찾는다(e5 + 거르기 v2, 읽기 전용 계정). 합친 순서 = 검색어 순서, 그 안은 순위 순, 중복은 처음 것만
 3. LLM 이 후보 안에서 limit 개까지 고르고, 쇼노트에 있는 내용으로만 한국어 소개와 근거 문장을 쓴다
 4. 코드가 다시 거른다(LLM 을 믿지 않는다): 후보 밖 id, 같은 id 두 번, 한 채널 3개째, limit 넘침은 버린다.
-   근거 문장은 LLM 에 보여 준 쇼노트에 그대로 있는 것만 남긴다. 채널·제목은 검색 결과 값으로 채운다
+   근거 문장은 LLM 에 보여 준 쇼노트에 그대로 있는 것만 남기고(지운 문장은 log.info), 남은 근거가 0개면
+   그 추천을 버린다("근거 없음"). 채널·제목은 검색 결과 값으로 채운다
 5. 기록: mix.service_runs 한 줄(성공·실패 모두). 기록이 실패해도 답은 돌려주고 error 에 적지 않는다(로그만)
 
 실패해도 예외를 던지지 않고 error 를 채워 돌려준다. 예외는 입력이 잘못됐을 때(limit 범위, 빈 질문)의 ValueError 뿐.
@@ -90,8 +91,12 @@ def check_question(question):
     return question.strip()
 
 
+_QUOTES = str.maketrans({"\u201c": '"', "\u201d": '"', "\u2018": "'", "\u2019": "'"})   # “ ” ‘ ’ → " '
+
+
 def _norm(s):
-    return re.sub(r"\s+", " ", s or "").strip().casefold()
+    """비교용: 굽은 따옴표·아포스트로피를 곧은 것으로, 공백 묶기, 대소문자 무시."""
+    return re.sub(r"\s+", " ", (s or "").translate(_QUOTES)).strip().casefold()
 
 
 def clean_queries(raw):
@@ -140,8 +145,15 @@ def filter_picks(raw_picks, candidates, shownotes, limit):
         note_text = _norm(shownotes.get(eid, ""))
         evidence = []
         for s in p.get("evidence") if isinstance(p.get("evidence"), list) else []:
-            if isinstance(s, str) and s.strip() and _norm(s) in note_text and s.strip() not in evidence:
+            if not isinstance(s, str) or not s.strip() or s.strip() in evidence:
+                continue
+            if _norm(s) in note_text:
                 evidence.append(s.strip())
+            else:
+                log.info("쇼노트에 없는 근거 문장 지움 (episode_id %s): %s", eid, s.strip())
+        if not evidence:
+            dropped.append((eid, "근거 없음"))
+            continue
         per_channel[cand["channel"]] = per_channel.get(cand["channel"], 0) + 1
         picks.append({"episode_id": eid, "channel": cand["channel"], "title": cand["title"],
                       "intro_ko": intro.strip(), "evidence": evidence[:MAX_EVIDENCE]})
