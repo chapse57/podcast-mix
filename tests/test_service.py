@@ -167,6 +167,23 @@ class KeyTests(unittest.TestCase):
         self.assertEqual(client.api_key, "sk-test-client")
         self.assertNotIn(sl.KEY_NAME, os.environ)
 
+    def test_key_source_stays_after_first_question(self):
+        """첫 질문으로 클라이언트를 만든 뒤에도 /health 의 key_source 는 실제 키 출처(예전엔 '주어진 클라이언트')."""
+        self.env_file.write_text("ANTHROPIC_API_KEY=sk-test-client\n", encoding="utf-8")
+        llm = sl.AnthropicLLM(model="m")
+        before = llm.key_status()
+        llm.client()
+        self.assertEqual(llm.key_status(), before)
+        self.assertIn(str(self.env_file), before[1])
+        with mock.patch.dict(os.environ, {sl.KEY_NAME: "sk-env"}):
+            self.assertEqual(llm.key_status(), (True, "환경 변수"))
+        self.env_file.unlink()                                   # 파일이 사라져도 만든 클라이언트는 키를 들고 있다
+        ok, where = llm.key_status()
+        self.assertTrue(ok)
+        self.assertIn(str(self.env_file), where)
+        self.assertIn("지금은 없음", where)
+        self.assertEqual(sl.AnthropicLLM(model="m", client=object()).key_status(), (True, "주어진 클라이언트"))
+
     def test_model_setting(self):
         with mock.patch.dict(os.environ, {sl.MODEL_ENV: ""}):
             self.assertEqual(sl.model_name(), "claude-haiku-5-5")

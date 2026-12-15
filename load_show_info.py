@@ -2,6 +2,7 @@
 public 은 건드리지 않는다. public.shows 에 없는 trackid 는 넣지 않고 알린다.
 
 사용: .venv\\Scripts\\python load_show_info.py data\\show_info.json [--db podcast]
+data/show_info.json 은 git 에 넣지 않는다(채널 소개글은 남이 쓴 글). 형식은 data/show_info.example.json
 """
 
 import argparse

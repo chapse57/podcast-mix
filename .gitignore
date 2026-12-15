@@ -8,3 +8,5 @@ __pycache__/
 mcp_server/calls.log
 secrets/
 out/
+# 채널 소개글 원문(남이 쓴 글). 형식은 data/show_info.example.json
+data/show_info.json

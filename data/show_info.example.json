@@ -1,0 +1,4 @@
+[
+{"trackid": 1000001, "title": "Example Sleep Stories", "rssurl": "https://example.com/feeds/sleep.xml", "ok": true, "description": "지어낸 예시: 잠들기 전에 듣는 짧은 이야기 채널 소개글.", "has_transcript": false, "transcript_items": 0, "error": null, "fetched_at": "2026-12-14T15:56:18+09:00"},
+{"trackid": 1000002, "title": "Example Talk Show", "rssurl": "https://example.com/feeds/talk.xml", "ok": false, "description": null, "has_transcript": false, "transcript_items": 0, "error": "HTTPError: 404", "fetched_at": "2026-12-14T15:56:19+09:00"}
+]

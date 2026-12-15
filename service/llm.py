@@ -89,13 +89,17 @@ class AnthropicLLM:
         self.model = model or model_name()
         self.max_tokens = max_tokens
         self._client = client
+        self._given = client is not None      # 시험용 가짜 클라이언트를 받았는가(만든 클라이언트와 구분)
+        self._key_where = None                # 클라이언트를 만들 때 키를 찾은 곳
         self._timeout = timeout if timeout is not None else float(os.environ.get(TIMEOUT_ENV) or DEFAULT_TIMEOUT)
 
     def key_status(self):
         """health 용: (키가 있는가, 어디서/왜 없는지). 값은 돌려주지 않는다."""
-        if self._client is not None:
+        if self._given:
             return True, "주어진 클라이언트"
         key, where = find_key()
+        if key is None and self._client is not None:
+            return True, f"{self._key_where} (지금은 없음, 이미 만든 클라이언트를 씀)"
         return key is not None, where
 
     def client(self):
@@ -105,6 +109,7 @@ class AnthropicLLM:
             if key is None:
                 raise LLMError(f"llm: API 키 없음 ({where})")
             self._client = anthropic.Anthropic(api_key=key, timeout=self._timeout, max_retries=2)
+            self._key_where = where
         return self._client
 
     def json(self, task, system, user, schema):

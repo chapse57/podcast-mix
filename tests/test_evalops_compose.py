@@ -32,6 +32,7 @@ class ComposeTests(unittest.TestCase):
         self.assertEqual(db["env_file"], ".env")
         self.assertIn("pgdata", self.c["volumes"])
         self.assertIn("pg_isready", " ".join(db["healthcheck"]["test"]))
+        self.assertEqual(db["restart"], "unless-stopped")                # PC·서버가 다시 켜지면 같이 뜬다
 
     def test_service(self):
         s = self.c["services"]["service"]
