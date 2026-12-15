@@ -360,6 +360,20 @@ class GuardCaseTests(unittest.TestCase):
             with self.subTest(cmd=cmd):
                 self.assertIsNotNone(guard.decide(shell(cmd, tool)))
 
+    def test_same_verdict_in_clean_clone(self):
+        """와일드카드 판정은 폴더에 지금 비밀 파일이 있는지와 상관없이 같다(깨끗한 clone 에서 'cat .*' 가 통과했었다).
+        점 무늬나 비밀 이름 조각이 든 무늬는 비밀 이름에 맞을 수 있으면 막는다. 폴더 통째 읽기는 따로(작업 폴더는 늘 막음)."""
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(tmp, True))
+        Path(tmp, "a.py").write_text("x", encoding="utf-8")
+        here = lambda cmd: {**shell(cmd), "cwd": tmp}
+        for cmd in ("cat .*", "head -1 .e*", "cat *.env", "type *pass*", "cat ./.??*"):
+            with self.subTest(cmd=cmd):
+                self.assertIsNotNone(guard.decide(here(cmd)))
+        for cmd in ("ls *", "cat *.py", "wc -l *", "head -3 *.py"):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(guard.decide(here(cmd)))
+
     def test_block_kind(self):
         self.assertEqual(guard.decide(shell("docker volume rm podcast-dev_pgdata"))[0], "DB구조")
         self.assertEqual(guard.decide(shell("docker exec podcast-dev-service env"))[0], "비밀파일")

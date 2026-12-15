@@ -663,6 +663,12 @@ def glob_hits_secret(word, cwd):
     head, tail = os.path.split(v)
     if re.search(r"[*?\[$`]", head):
         return True
+    # 점으로 시작하거나 비밀 이름 조각이 든 무늬는, 폴더에 무엇이 있든 비밀 파일 이름에 맞을 수 있으면 막는다.
+    # 깨끗한 clone 처럼 지금 비밀 파일이 없어도 같은 명령은 같은 판정. 셸의 * 는 점 파일에 맞지 않는다
+    if tail.startswith(".") or re.search(r"(?i)env|pass|secret", tail):
+        if any(fnmatch.fnmatch(n, tail) and (tail.startswith(".") or not n.startswith("."))
+               for n in SECRET_SAMPLES + ("secrets",)):
+            return True
     try:
         names = os.listdir(resolve(head or ".", cwd))
     except OSError:
