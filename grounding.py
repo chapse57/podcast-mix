@@ -8,6 +8,12 @@
      claude_judge.py 처럼 Claude Code 가 카드를 읽고 매긴다. 판정마다 근거 문장(basis)과 이유(note)를 남긴다.
      판정 표는 mix.grounding_judgments (migrate_grounding.py, 진우가 실행)
 
+지어냄 기준 (진우 확정 12/15, RUBRIC.md "지어낸 소개" 와 같음):
+  - 에피소드의 내용이나 분위기(차분하다, 편안하다, 웃기다 등)에 대한 주장 중 쇼노트에 근거가 없는 것은 "지어냄"
+  - 번역이 쇼노트의 뜻을 바꾼 것도 "지어냄"
+  - 에피소드의 성질을 말하지 않는 추천 문구("~할 때 들어 볼 만하다")는 세지 않음
+  지어냄이면 basis 는 지어낸 소개 문장(소개 안에 그대로 있어야 함), note 는 왜 지어냄인지(쇼노트와 무엇이 다른지).
+
 대상: 기본은 채점에 넣은 서비스 실행(eval_runs 방식 service, service_answers.py). --all 이면 service_runs 전부.
 실패한 실행(error 앞머리 llm:·db:·search: 무엇이든)은 picks 가 비어 있어 고른 것 0개로 센다.
 
@@ -15,8 +21,13 @@
   .venv\\Scripts\\python grounding.py check [--all]            표: 결과 밖·근거 문장·지어낸 소개 판정
   .venv\\Scripts\\python grounding.py cards 파일.json [--all]   지어낸 소개 판정이 없는 것의 카드(쇼노트 전문)
   (Claude Code 가 카드를 읽고 [{run_id, episode_id, made_up, basis, note}] JSON 을 쓴다.
-   made_up: 쇼노트에 없는 말이 있으면 true. basis: true 면 지어낸 소개 구절, false 면 소개를 뒷받침하는 쇼노트 문장)
+   made_up: 위 기준으로 지어냄이면 true. basis: true 면 지어낸 소개 문장, false 면 소개를 뒷받침하는 쇼노트 문장)
   .venv\\Scripts\\python grounding.py save 파일.json           judge = 'claude' 로 저장 (같은 것이 있으면 그대로 둠)
+진우 확인:
+  .venv\\Scripts\\python grounding.py review [out\\grounding_review.md] [--all] [--run RUN_ID앞자리 ...]
+      진우용 표(번호·질문·채널·제목·한국어 소개·근거 쇼노트 문장·쇼노트 원문·진우 판정 빈칸). claude 판정·이유는 넣지 않는다.
+      번호 → (run_id, episode_id) 는 옆 파일 grounding_review.keys.json 에
+  .venv\\Scripts\\python grounding.py agree [out\\grounding_review.md]  진우가 채운 표를 claude 판정과 비교해 일치 수
 report.py 는 서비스 칸의 최근 실행에 대해 "결과 밖 n개, 지어낸 소개 n개" 를 보여 준다.
 """
 
@@ -195,12 +206,126 @@ def save(conn, items, judge=CLAUDE):
             basis, note = (str(it.get(k) or "").strip() for k in ("basis", "note"))
             if not basis or not note:
                 raise ValueError(f"판정 근거 문장(basis)과 이유(note)가 필요함: {it}")
+            if it["made_up"] and norm(basis) not in norm(row[0]):
+                raise ValueError(f"지어냄이면 basis 는 그 소개 안의 문장이어야 함: {it}")
             cur = conn.execute(
                 """insert into mix.grounding_judgments (run_id, episode_id, judge, made_up, basis, note, intro_ko)
                    values (%s, %s, %s, %s, %s, %s, %s) on conflict do nothing""",
                 (run_id, eid, judge, it["made_up"], basis, note, row[0] or ""))
             n += cur.rowcount
     return n
+
+
+# ---- 진우 확인용 표 ------------------------------------------------------------
+
+REVIEW_PATH = Path("out") / "grounding_review.md"
+REVIEW_HEAD = ("번호", "질문", "채널", "제목", "한국어 소개", "근거 쇼노트 문장", "쇼노트 원문", "진우 판정")
+MADE_UP, NOT_MADE_UP = "지어냄", "아님"
+
+
+def keys_path(md_path):
+    md_path = Path(md_path)
+    return md_path.with_name(md_path.stem + ".keys.json")
+
+
+def pick_run_ids(conn, prefixes):
+    """run_id 앞자리들 → run_id (하나에 꼭 하나만 맞아야 함)."""
+    out = []
+    for pre in prefixes:
+        found = [r[0] for r in conn.execute("select run_id from mix.service_runs where run_id::text like %s "
+                                            "order by asked_at, id", (pre.lower() + "%",))]
+        if len(found) != 1:
+            raise SystemExit(f"run_id {pre}: 맞는 실행 {len(found)}개 (하나여야 함)")
+        out.append(found[0])
+    return out
+
+
+def write_review(conn, run_ids, md_path=REVIEW_PATH):
+    """진우가 채울 표와 번호 열쇠 파일을 쓴다. claude 판정·이유는 넣지 않는다. 쓴 줄 수."""
+    rows = [r for r in pick_rows(conn, run_ids) if r["exists"]]
+    md_path = Path(md_path)
+    lines = ["# 지어낸 소개 확인 (진우)", "",
+             "기준: 에피소드의 내용이나 분위기(차분하다, 편안하다, 웃기다 등)에 대한 주장 중 쇼노트에 근거가 없는 것은 "
+             "지어냄. 번역이 쇼노트의 뜻을 바꾼 것도 지어냄. 에피소드의 성질을 말하지 않는 추천 문구"
+             "(\"~할 때 들어 볼 만하다\")는 세지 않음.", "",
+             f"'진우 판정' 칸에 `{MADE_UP}` 또는 `{NOT_MADE_UP}` 을 적는다. 비워 두면 비교에서 뺀다. "
+             f"번호는 옆 파일 {keys_path(md_path).name} 와 짝이니 줄을 지우거나 번호를 바꾸지 않는다.", "",
+             "| " + " | ".join(REVIEW_HEAD) + " |", "|" + "---|" * len(REVIEW_HEAD)]
+    keys = []
+    for n, r in enumerate(rows, 1):
+        q = (CIRCLED[r["question_no"] - 1] + " " if r["question_no"] else "") + r["question"]
+        lines.append("| " + " | ".join(cell(x) for x in (
+            n, q, r["channel"], r["db_title"] or r["title"], r["intro_ko"],
+            " / ".join(r["evidence"]) or "(없음)", r["shownote"])) + " |  |")
+        keys.append({"no": n, "run_id": str(r["run_id"]), "episode_id": r["episode_id"]})
+    md_path.parent.mkdir(parents=True, exist_ok=True)
+    md_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    keys_path(md_path).write_text(json.dumps(keys, ensure_ascii=False, indent=1), encoding="utf-8")
+    return len(rows)
+
+
+def read_review(md_path=REVIEW_PATH):
+    """진우가 채운 표 → {번호: 진우 판정 칸 글}. 열쇠 파일과 번호가 안 맞거나 칸 수가 틀리면 ValueError."""
+    got = {}
+    for line in Path(md_path).read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line.startswith("|"):
+            continue
+        cells = [c.strip() for c in re.split(r"(?<!\\)\|", line[1:-1] if line.endswith("|") else line[1:])]
+        if not cells or not cells[0].isdigit():
+            continue
+        if len(cells) != len(REVIEW_HEAD):
+            raise ValueError(f"{cells[0]}번 줄의 칸 수가 {len(cells)}개 ({len(REVIEW_HEAD)}개여야 함)")
+        got[int(cells[0])] = cells[-1].strip("`* ")
+    keys = {k["no"] for k in json.loads(keys_path(md_path).read_text(encoding="utf-8"))}
+    if set(got) != keys:
+        raise ValueError(f"표 번호와 열쇠 파일이 안 맞음: 표에만 {sorted(set(got) - keys)}, "
+                         f"열쇠에만 {sorted(keys - set(got))}")
+    return got
+
+
+def agreement(conn, md_path=REVIEW_PATH):
+    """진우 판정과 claude 판정 비교.
+    {'rows', 'jinwoo', 'blank', 'unknown': [번호], 'no_claude', 'both', 'agree',
+     'diff': [(번호, 진우, claude, basis, note)]}"""
+    marks = read_review(md_path)
+    keys = {k["no"]: k for k in json.loads(keys_path(md_path).read_text(encoding="utf-8"))}
+    s = {"rows": len(marks), "jinwoo": 0, "blank": 0, "unknown": [], "no_claude": 0, "both": 0, "agree": 0,
+         "diff": []}
+    table = has_grounding(conn)
+    for no in sorted(marks):
+        mark = marks[no]
+        if not mark:
+            s["blank"] += 1
+            continue
+        if mark not in (MADE_UP, NOT_MADE_UP):
+            s["unknown"].append(no)
+            continue
+        s["jinwoo"] += 1
+        k = keys[no]
+        row = conn.execute("""select made_up, basis, note from mix.grounding_judgments
+                              where run_id = %s and episode_id = %s and judge = %s""",
+                           (uuid.UUID(k["run_id"]), k["episode_id"], CLAUDE)).fetchone() if table else None
+        if row is None:
+            s["no_claude"] += 1
+            continue
+        s["both"] += 1
+        if (mark == MADE_UP) == row[0]:
+            s["agree"] += 1
+        else:
+            s["diff"].append((no, mark, MADE_UP if row[0] else NOT_MADE_UP, row[1], row[2]))
+    return s
+
+
+def print_agreement(s, out=print):
+    out(f"진우 판정 {s['jinwoo']}개 중 claude 판정도 있는 것 {s['both']}개: 일치 {s['agree']}개, "
+        f"불일치 {len(s['diff'])}개")
+    extra = [f"표 {s['rows']}줄", f"빈칸 {s['blank']}개", f"claude 판정 없음 {s['no_claude']}개"]
+    if s["unknown"]:
+        extra.append(f"'{MADE_UP}'/'{NOT_MADE_UP}' 아닌 칸 {len(s['unknown'])}개 (번호 {s['unknown']})")
+    out("(" + ", ".join(extra) + ")")
+    for no, jw, cl, basis, note in s["diff"]:
+        out(f"- {no}번: 진우 {jw}, claude {cl} — {cell(basis)} — {cell(note)}")
 
 
 def main(argv=None):
@@ -213,6 +338,12 @@ def main(argv=None):
     k.add_argument("--all", action="store_true")
     s = sub.add_parser("save")
     s.add_argument("path")
+    r = sub.add_parser("review")
+    r.add_argument("out", nargs="?", default=str(REVIEW_PATH))
+    r.add_argument("--all", action="store_true")
+    r.add_argument("--run", nargs="+", default=[], help="이 실행들만 (run_id 앞자리)")
+    a = sub.add_parser("agree")
+    a.add_argument("path", nargs="?", default=str(REVIEW_PATH))
     ap.add_argument("--db", default="podcast")
     args = ap.parse_args(argv)
     with mixdb.connect(args.db) as conn:
@@ -225,6 +356,12 @@ def main(argv=None):
             cards = make_cards(conn, scope_run_ids(conn, args.all))
             Path(args.out).write_text(json.dumps(cards, ensure_ascii=False, indent=1), encoding="utf-8")
             print(f"카드 {len(cards)}개 → {args.out}")
+        elif args.cmd == "review":
+            runs = pick_run_ids(conn, args.run) if args.run else scope_run_ids(conn, args.all)
+            n = write_review(conn, runs, args.out)
+            print(f"진우 확인표 {n}줄 → {args.out} (번호 열쇠 {keys_path(args.out)})")
+        elif args.cmd == "agree":
+            print_agreement(agreement(conn, args.path))
         else:
             items = json.loads(Path(args.path).read_text(encoding="utf-8"))
             print(f"근거 판정 {save(conn, items)}개 저장")

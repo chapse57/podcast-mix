@@ -8,6 +8,7 @@ mix.service_runs 에 한 줄 남긴다(약속 b). service/ 폴더가 없어도 �
 import contextlib
 import io
 import json
+import re
 import shutil
 import sys
 import tempfile
@@ -298,10 +299,14 @@ class EvalOpsDbTests(DbCase):
         with self.assertRaises(ValueError):
             gr.save(self.conn, [{"run_id": first["run_id"], "episode_id": first["episode_id"], "made_up": "yes",
                                  "basis": "b", "note": "n"}])
+        with self.assertRaises(ValueError) as cm:                             # 지어냄인데 basis 가 소개 안에 없음
+            gr.save(self.conn, [{"run_id": first["run_id"], "episode_id": first["episode_id"], "made_up": True,
+                                 "basis": "소개에 없는 말", "note": "쇼노트에 없음"}])
+        self.assertIn("소개 안의 문장", str(cm.exception))
         self.assertEqual(self.q("select count(*) from mix.grounding_judgments"), 0)
 
         items = [{"run_id": x["run_id"], "episode_id": x["episode_id"], "made_up": k == 0,
-                  "basis": "지어낸 구절" if k == 0 else "쇼노트 문장", "note": "이유"} for k, x in enumerate(cards)]
+                  "basis": x["intro_ko"] if k == 0 else "쇼노트 문장", "note": "이유"} for k, x in enumerate(cards)]
         self.assertEqual(gr.save(self.conn, items), 13)
         self.assertEqual(gr.save(self.conn, items), 0)                         # 같은 것은 그대로
         self.assertEqual(gr.make_cards(self.conn, runs), [])
@@ -343,6 +348,81 @@ class EvalOpsDbTests(DbCase):
             self.assertEqual(gr.main(["--db", TEST_DB, "check"]), 0)
         self.assertIn("근거 판정 5개 저장", buf.getvalue())
         self.assertIn("결과 밖 0개, 지어낸 소개 0개", buf.getvalue())
+
+    def test_grounding_review(self):
+        """진우 확인표: 칸 이름, claude 판정·이유는 없음, 채운 표를 읽어 claude 판정과 일치 수."""
+        self.run_sa(FakeAsk(self.conn, self.eps, self.plan), numbers=(1, 3))
+        runs = gr.scope_run_ids(self.conn)
+        cards = gr.make_cards(self.conn, runs)
+        self.assertEqual(len(cards), 10)
+        secret = "CLAUDE-ONLY-이유"
+        gr.save(self.conn, [{"run_id": c["run_id"], "episode_id": c["episode_id"], "made_up": k < 2,
+                             "basis": c["intro_ko"] if k < 2 else c["evidence"][0], "note": f"{secret} {k}"}
+                            for k, c in enumerate(cards) if k < 6])            # 7~10번은 claude 판정 없음
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        md = tmp / "grounding_review.md"
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(gr.main(["--db", TEST_DB, "review", str(md)]), 0)
+        self.assertIn("진우 확인표 10줄", buf.getvalue())
+        text = md.read_text(encoding="utf-8")
+        self.assertIn("| 번호 | 질문 | 채널 | 제목 | 한국어 소개 | 근거 쇼노트 문장 | 쇼노트 원문 | 진우 판정 |", text)
+        self.assertNotIn(secret, text)                                         # claude 이유 없음
+        self.assertNotIn("claude", text.lower())
+        self.assertNotIn("지어냄*", text)
+        keys = json.loads(gr.keys_path(md).read_text(encoding="utf-8"))
+        self.assertEqual([(k["run_id"], k["episode_id"]) for k in keys],
+                         [(c["run_id"], c["episode_id"]) for c in cards])
+        self.assertEqual(gr.read_review(md), {n: "" for n in range(1, 11)})   # 진우 판정은 빈칸
+        first_row = next(x for x in text.splitlines() if x.startswith("| 1 |"))
+        self.assertIn(cards[0]["intro_ko"], first_row)
+        self.assertIn(cards[0]["evidence"][0], first_row)
+        self.assertIn(RUBRIC.get(1).ko, first_row)
+
+        # 진우가 채움: 1 지어냄(일치), 2 아님(불일치), 3 지어냄(불일치), 4 아님(일치), 5 빈칸, 6 '몰라', 7 아님(claude 없음)
+        marks = {1: "지어냄", 2: "아님", 3: "지어냄", 4: "**아님**", 6: "몰라", 7: "아님"}
+        filled = []
+        for line in text.splitlines():
+            m = re.match(r"^\| (\d+) \|", line)
+            if m and int(m.group(1)) in marks:
+                line = line[:-len(" |  |")] + f" | {marks[int(m.group(1))]} |"
+            filled.append(line)
+        md.write_text("\n".join(filled) + "\n", encoding="utf-8")
+        s = gr.agreement(self.conn, md)
+        self.assertEqual((s["rows"], s["jinwoo"], s["both"], s["agree"], s["blank"], s["no_claude"], s["unknown"]),
+                         (10, 5, 4, 2, 4, 1, [6]))
+        self.assertEqual([(d[0], d[1], d[2]) for d in s["diff"]], [(2, "아님", "지어냄"), (3, "지어냄", "아님")])
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(gr.main(["--db", TEST_DB, "agree", str(md)]), 0)
+        self.assertIn("진우 판정 5개 중 claude 판정도 있는 것 4개: 일치 2개, 불일치 2개", buf.getvalue())
+        self.assertIn(f"{secret} 1", buf.getvalue())                          # 불일치 이유는 화면에만
+
+        # 줄을 지우거나 칸을 망가뜨리면 오류
+        md.write_text("\n".join(x for x in filled if not x.startswith("| 3 |")) + "\n", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            gr.read_review(md)
+        md.write_text("\n".join(x + " 더 |" if x.startswith("| 3 |") else x for x in filled) + "\n",
+                      encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "칸 수"):
+            gr.read_review(md)
+        md.write_text("\n".join(x[:-2] if x.startswith("| 3 |") else x for x in filled) + "\n", encoding="utf-8")
+        self.assertEqual(gr.read_review(md)[3], "지어냄")                     # 끝의 | 는 빠져도 됨
+
+        # --run 으로 한 실행만
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(gr.main(["--db", TEST_DB, "review", str(md), "--run", str(runs[1])[:8]]), 0)
+        self.assertIn("진우 확인표 5줄", buf.getvalue())
+
+    def test_rubric_has_made_up_rule(self):
+        rubric = (Path(__file__).resolve().parent.parent / "RUBRIC.md").read_text(encoding="utf-8")
+        for phrase in ("쇼노트에 근거가 없는 것은 \"지어냄\"", "번역이 쇼노트의 뜻을 바꾼 것도 \"지어냄\"",
+                       "\"~할 때 들어 볼 만하다\")는 세지 않음"):
+            self.assertIn(phrase, rubric)
+            self.assertIn(phrase, gr.__doc__)
+        self.assertFalse(any("지어낸" in q.ko for q in ev.load_rubric().questions))  # 새 절이 질문으로 읽히지 않음
 
     def test_grounding_without_table(self):
         self.run_sa(FakeAsk(self.conn, self.eps, self.plan), numbers=(1,))
