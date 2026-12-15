@@ -88,6 +88,24 @@ class ComposeTests(unittest.TestCase):
         self.assertRegex(text, r"(?m)^USER app")
         self.assertIn("/run/secrets/db_passwords", text)
 
+    def test_dockerfile_pip_first_and_torch_no_deps(self):
+        """12/15 빌드 실패: 오래된 pip 이 torch 저장소의 typing_extensions 를 버리고 소스로 만들다 멈춤.
+        pip 을 먼저 올리고, torch 는 CPU 저장소에서 --no-deps 로 하나만, 나머지는 requirements.txt 로 PyPI 에서."""
+        text = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+        run = re.search(r"(?ms)^RUN .*?(?=^\S|\Z)", text.split("COPY requirements.txt .", 1)[1]).group(0)
+        upgrade = re.search(r"pip install --upgrade pip", run)
+        self.assertIsNotNone(upgrade, "pip 을 올리지 않음")
+        torch_cmd = re.search(r"pip install ([^&\\]*)--index-url https://download\.pytorch\.org/whl/cpu([^&\\]*)", run)
+        self.assertIsNotNone(torch_cmd, "torch 를 CPU 저장소에서 깔지 않음")
+        self.assertIn("--no-deps", torch_cmd.group(0))
+        self.assertLess(upgrade.start(), torch_cmd.start())                # pip 을 먼저
+        reqs = re.search(r"pip install -r /tmp/req\.txt", run)
+        self.assertIsNotNone(reqs)
+        self.assertLess(torch_cmd.start(), reqs.start())
+        self.assertNotIn("--index-url", run[reqs.start():reqs.end()])       # 나머지는 PyPI
+        self.assertRegex(run, r"grep -viE '\^\(pywin32\|torch\)=='")          # requirements 에서 torch 는 뺀다
+        self.assertRegex(run, r"nvidia-\|triton")                           # CUDA 가 딸려 오면 실패
+
     def test_dockerignore(self):
         lines = {x.strip() for x in (ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()}
         for must in (".env", "*.env", "secrets/", ".venv/", ".hf-cache/", "dump/", ".git", ".claude/"):
