@@ -4,7 +4,9 @@
 - AnthropicLLM: 구조화 출력 요청, 토큰, 거절·잘림·JSON 아님·시간 초과·접속 실패·API 오류를 'llm: ...' 로
 - ask: 약속 a 모양(칸 이름 그대로), 검색어별 결과 합치기, LLM 을 믿지 않는 거르기(후보 밖·중복·한 채널 3개째·limit),
   근거 문장은 쇼노트에 그대로 있는 것만(굽은 따옴표 같게), 근거 0개 추천은 버림, note, 토큰 합, 실패해도 예외 없이 error, 기록 실패해도 답, limit 1~10
-- FastAPI: POST /ask 200·422, LLM 실패도 200 + error, GET /health 200·503
+- FastAPI: POST /ask 200·422, LLM 실패도 200 + error, GET /health 200·503, 뜰 때 검색 준비(준비 전·실패면 503 + 이유,
+  걸린 초를 로그에), 가짜 searcher 면 진짜 모델을 부르지 않음, 동시에 와도 모델은 한 번만
+- DB 재시작(연결이 서버 쪽에서 끊김): 한 번만 다시 연결해 다시 검색
 - 시험 DB(PODCAST_TEST_DB): 진짜 Searcher(가짜 벡터) + 가짜 LLM 으로 ask → mix.service_runs 한 줄이 답과 같다
 """
 
@@ -15,6 +17,8 @@ import logging
 import os
 import shutil
 import tempfile
+import threading
+import time
 import unittest
 import uuid
 from pathlib import Path
@@ -428,6 +432,73 @@ class AppTests(unittest.TestCase):
         self.assertIn("OperationalError", body["db"]["error"])
         self.assertEqual(body["llm"], {"model": "fake-llm", "key": True, "key_source": "가짜"})
 
+    def ok_db(self):
+        return mock.patch("service.app.check_db", lambda name: {"ok": True, "snapshot_id": 1, "service_runs": True,
+                                                                 "error": None})
+
+    def test_health_waits_for_search_warmup(self):
+        gate = threading.Event()
+
+        class SlowSearcher(StubSearcher):
+            def warm(self):
+                gate.wait(10)
+                return {"model": 1.5, "filter": 0.5, "excluded": 7}
+        app = create_app(llm=FakeLLM(), searcher=SlowSearcher({}), recorder=Records(), dbname="x")
+        with self.ok_db(), TestClient(app) as c:
+            r = c.get("/health")
+            self.assertEqual(r.status_code, 503)
+            self.assertEqual(r.json()["search"]["status"], "준비 중")
+            self.assertIn("검색 준비 중", r.json()["search"]["reason"])
+            with self.assertLogs("service", logging.INFO) as logs:
+                gate.set()
+                self.assertTrue(app.state.warmup.wait(10))
+            r = c.get("/health")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["search"]["timing"], {"model": 1.5, "filter": 0.5, "excluded": 7})
+        self.assertRegex("\n".join(logs.output), r"검색 준비 끝 [\d.]+초 \(e5 모델 1.5초, 거르기 목록 0.5초, 뺀 에피소드 7개\)")
+
+    def test_health_warmup_failure(self):
+        class BadSearcher(StubSearcher):
+            def warm(self):
+                raise RuntimeError("모델 파일 없음")
+        app = create_app(llm=FakeLLM(), searcher=BadSearcher({}), recorder=Records(), dbname="x")
+        with self.ok_db(), self.assertLogs("service", logging.ERROR), TestClient(app) as c:
+            self.assertTrue(app.state.warmup.wait(10))
+            r = c.get("/health")
+        self.assertEqual(r.status_code, 503)
+        self.assertEqual(r.json()["search"]["reason"], "검색 준비 실패: RuntimeError: 모델 파일 없음")
+
+    def test_fake_searcher_never_loads_real_model(self):
+        def boom(*a, **k):
+            raise AssertionError("진짜 모델·기본 searcher 를 불렀다")
+        with mock.patch.object(ms, "load_model", boom), mock.patch.object(sp, "default_searcher", boom), \
+                self.ok_db():
+            app = create_app(llm=FakeLLM({"queries": ["q"]}, {"picks": []}), searcher=StubSearcher({"q": [1]}),
+                             recorder=Records(), dbname="x")
+            with TestClient(app) as c:
+                self.assertTrue(app.state.warmup.wait(10))
+                self.assertEqual(c.get("/health").status_code, 200)
+                self.assertEqual(c.post("/ask", json={"question": "질문"}).status_code, 200)
+        self.assertEqual(app.state.warmup.status, "준비됨")
+
+    def test_model_loaded_once_when_two_questions_come_together(self):
+        loads = []
+
+        def slow_load(spec):
+            loads.append(spec.name)
+            time.sleep(0.3)
+            return "모델"
+        s = ms.Searcher(dbname="x")
+        with mock.patch.object(ms, "load_model", slow_load), \
+                mock.patch.object(ms, "encode_queries", lambda model, spec, texts: [[0.1] * 3 for _ in texts]):
+            threads = [threading.Thread(target=s.encode, args=(q,)) for q in ("첫 질문", "둘째 질문")]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(10)
+            self.assertEqual(s.encode("셋째"), [0.1, 0.1, 0.1])
+        self.assertEqual(len(loads), 1)
+
     def test_health_no_key(self):
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp, True)
@@ -524,9 +595,50 @@ class ServiceDbTests(unittest.TestCase):
                        recorder=lambda res, meta: sp.record_run(res, meta, TEST_DB))
         self.assertTrue(r["error"].startswith("db: 접속 실패"), r["error"])
 
+    def test_db_restart_reconnects_once(self):
+        """DB 가 재시작되면(연결이 서버 쪽에서 끊기면) Searcher 가 들고 있던 연결이 죽는다.
+        재현: 시험 DB 에서 그 연결의 백엔드를 pg_terminate_backend 로 끊는다. 다음 검색은 한 번만 다시 연결해 성공해야 한다."""
+        s = self.searcher()
+        before = [x["episode_id"] for x in s.search("calm stories", 3)]
+        pid = s.conn().info.backend_pid
+        self.assertTrue(self.conn.execute("select pg_terminate_backend(%s)", (pid,)).fetchone()[0])
+        connects = []
+        real = ms.connect_readonly
+        with mock.patch.object(ms, "connect_readonly", side_effect=lambda db=None: connects.append(db) or real(db)):
+            with self.assertLogs("service", logging.WARNING) as logs:
+                after = [x["episode_id"] for x in s.search("calm stories", 3)]
+        self.assertEqual(after, before)
+        self.assertEqual(len(connects), 1)                              # 한 번만 다시 연결
+        self.assertIn("다시 연결", "\n".join(logs.output))
+        self.assertNotEqual(s.conn().info.backend_pid, pid)
+
+    def test_db_down_retry_does_not_loop(self):
+        """끊긴 뒤 다시 연결도 실패하면 한 번만 해 보고 그 오류를 낸다(ask 는 error 칸에)."""
+        s = self.searcher()
+        s.search("calm stories", 3)
+        self.conn.execute("select pg_terminate_backend(%s)", (s.conn().info.backend_pid,))
+        calls = []
+
+        def down(db=None):
+            calls.append(db)
+            raise psycopg.OperationalError("connection failed: 꺼짐")
+        with mock.patch.object(ms, "connect_readonly", side_effect=down), self.assertLogs("service", logging.WARNING):
+            r = sp.ask("질문", 3, llm=FakeLLM({"queries": ["q"]}), searcher=s, recorder=lambda res, meta: None)
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(r["error"].startswith("db: 접속 실패"), r["error"])
+
+    def test_searcher_warm(self):
+        t = self.searcher().warm()
+        self.assertEqual(t["excluded"], len(textfilter.excluded_episodes(self.conn)))
+        self.assertGreaterEqual(t["model"], 0)
+        self.assertGreaterEqual(t["filter"], 0)
+
     def test_app_with_db(self):
-        c = TestClient(create_app(llm=FakeLLM({"queries": ["calm stories"]}, picks_first_two),
-                                  searcher=self.searcher(), dbname=TEST_DB))
+        app = create_app(llm=FakeLLM({"queries": ["calm stories"]}, picks_first_two),
+                         searcher=self.searcher(), dbname=TEST_DB)
+        c = TestClient(app)
+        app.state.warmup.start()
+        self.assertTrue(app.state.warmup.wait(60))
         h = c.get("/health")
         self.assertEqual(h.status_code, 200, h.text)
         self.assertEqual(h.json()["db"]["snapshot_id"], mixdb.latest_snapshot_id(self.conn))
