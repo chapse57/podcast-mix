@@ -23,11 +23,17 @@
   (Claude Code 가 카드를 읽고 [{run_id, episode_id, made_up, basis, note}] JSON 을 쓴다.
    made_up: 위 기준으로 지어냄이면 true. basis: true 면 지어낸 소개 문장, false 면 소개를 뒷받침하는 쇼노트 문장)
   .venv\\Scripts\\python grounding.py save 파일.json           judge = 'claude' 로 저장 (같은 것이 있으면 그대로 둠)
-진우 확인:
-  .venv\\Scripts\\python grounding.py review [out\\grounding_review.md] [--all] [--run RUN_ID앞자리 ...]
+실행 고르기 (check·cards·review·agree 공통, select_runs 하나로): 없으면 채점 실행 전부, --all 전부,
+  --latest 질문마다 가장 최근 채점 실행 하나, --run RUN_ID앞자리 ... 그 실행들.
+  판정 묶음(bundle_rows) = 고른 실행들의 소개 전부. review 표와 cards 는 같은 옵션이면 같은 묶음이다
+  (cards 는 그 중 claude 판정이 아직 없는 것만).
+진우 확인 (판정 대상: 질문마다 최근 실행 → --latest):
+  .venv\\Scripts\\python grounding.py cards out\\cards.json --latest  → Claude 판정 → save
+  .venv\\Scripts\\python grounding.py review [out\\grounding_review.md] [--latest | --all | --run RUN_ID앞자리 ...]
       진우용 표(번호·질문·채널·제목·한국어 소개·근거 쇼노트 문장·쇼노트 원문·진우 판정 빈칸). claude 판정·이유는 넣지 않는다.
       번호 → (run_id, episode_id) 는 옆 파일 grounding_review.keys.json 에
-  .venv\\Scripts\\python grounding.py agree [out\\grounding_review.md]  진우가 채운 표를 claude 판정과 비교해 일치 수
+  .venv\\Scripts\\python grounding.py agree [out\\grounding_review.md] [--latest]  진우가 채운 표를 claude 판정과 비교해
+      일치 수. 실행 고르기 옵션을 주면 표의 묶음이 그 묶음과 같은지 먼저 보고, 다르면 멈춘다
 report.py 는 서비스 칸의 최근 실행에 대해 "결과 밖 n개, 지어낸 소개 n개" 를 보여 준다.
 """
 
@@ -78,6 +84,38 @@ def scope_run_ids(conn, all_runs=False):
         """select s.run_id from mix.service_runs s
            where exists (select 1 from mix.eval_runs r where r.run_id = s.run_id and r.query_mode = %s)
            order by s.asked_at, s.id""", (SERVICE,))]
+
+
+def latest_run_ids(conn):
+    """채점에 넣은 서비스 실행 중 질문(번호)마다 가장 최근 것 하나. 질문 번호 순."""
+    if not has_service_runs(conn):
+        return []
+    return [r[0] for r in conn.execute(
+        """select run_id from (
+               select distinct on (q.no) q.no, s.run_id from mix.service_runs s
+               cross join lateral (select min(r.question_no) as no from mix.eval_runs r
+                                   where r.run_id = s.run_id and r.query_mode = %s) q
+               where q.no is not null
+               order by q.no, s.asked_at desc, s.id desc) t
+           order by no""", (SERVICE,))]
+
+
+def select_runs(conn, all_runs=False, latest=False, runs=()):
+    """review·cards·agree·check 가 함께 쓰는 실행 고르기. runs(run_id 앞자리) > latest > all_runs > 채점 실행 전부."""
+    if runs:
+        return pick_run_ids(conn, runs)
+    if latest:
+        return latest_run_ids(conn)
+    return scope_run_ids(conn, all_runs)
+
+
+def bundle_rows(conn, run_ids):
+    """판정 묶음: 그 실행들의 picks 중 DB 에 있는 에피소드 전부. review 표와 cards 가 이것을 쓴다."""
+    return [r for r in pick_rows(conn, run_ids) if r["exists"]]
+
+
+def bundle_keys(conn, run_ids):
+    return [(str(r["run_id"]), r["episode_id"]) for r in bundle_rows(conn, run_ids)]
 
 
 def pick_rows(conn, run_ids):
@@ -180,7 +218,7 @@ def make_cards(conn, run_ids):
     return [{"run_id": str(r["run_id"]), "episode_id": r["episode_id"], "question": r["question"],
              "show": r["channel"], "title": r["db_title"] or r["title"], "shownote": r["shownote"],
              "intro_ko": r["intro_ko"], "evidence": r["evidence"], "inside_candidates": r["inside"]}
-            for r in pick_rows(conn, run_ids) if r["made_up"] is None and r["exists"]]
+            for r in bundle_rows(conn, run_ids) if r["made_up"] is None]
 
 
 def save(conn, items, judge=CLAUDE):
@@ -242,7 +280,7 @@ def pick_run_ids(conn, prefixes):
 
 def write_review(conn, run_ids, md_path=REVIEW_PATH):
     """진우가 채울 표와 번호 열쇠 파일을 쓴다. claude 판정·이유는 넣지 않는다. 쓴 줄 수."""
-    rows = [r for r in pick_rows(conn, run_ids) if r["exists"]]
+    rows = bundle_rows(conn, run_ids)
     md_path = Path(md_path)
     lines = ["# 지어낸 소개 확인 (진우)", "",
              "기준: 에피소드의 내용이나 분위기(차분하다, 편안하다, 웃기다 등)에 대한 주장 중 쇼노트에 근거가 없는 것은 "
@@ -284,12 +322,18 @@ def read_review(md_path=REVIEW_PATH):
     return got
 
 
-def agreement(conn, md_path=REVIEW_PATH):
-    """진우 판정과 claude 판정 비교.
+def agreement(conn, md_path=REVIEW_PATH, run_ids=None):
+    """진우 판정과 claude 판정 비교. run_ids 를 주면 표의 묶음이 그 실행들의 묶음과 같은지 먼저 본다(다르면 ValueError).
     {'rows', 'jinwoo', 'blank', 'unknown': [번호], 'no_claude', 'both', 'agree',
      'diff': [(번호, 진우, claude, basis, note)]}"""
     marks = read_review(md_path)
     keys = {k["no"]: k for k in json.loads(keys_path(md_path).read_text(encoding="utf-8"))}
+    if run_ids is not None:
+        have = {(k["run_id"], k["episode_id"]) for k in keys.values()}
+        want = set(bundle_keys(conn, run_ids))
+        if have != want:
+            raise ValueError(f"표 묶음이 고른 실행들의 묶음과 다름: 표에만 {len(have - want)}개, "
+                             f"실행에만 {len(want - have)}개 (review 를 같은 옵션으로 다시 만든다)")
     s = {"rows": len(marks), "jinwoo": 0, "blank": 0, "unknown": [], "no_claude": 0, "both": 0, "agree": 0,
          "diff": []}
     table = has_grounding(conn)
@@ -331,37 +375,44 @@ def print_agreement(s, out=print):
 def main(argv=None):
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
-    c = sub.add_parser("check")
-    c.add_argument("--all", action="store_true", help="채점에 안 넣은 서비스 실행까지 전부")
+    def scope(p):
+        g = p.add_mutually_exclusive_group()
+        g.add_argument("--all", action="store_true", help="채점에 안 넣은 서비스 실행까지 전부")
+        g.add_argument("--latest", action="store_true", help="질문마다 가장 최근 채점 실행 하나")
+        g.add_argument("--run", nargs="+", default=[], help="이 실행들만 (run_id 앞자리)")
+
+    scope(sub.add_parser("check"))
     k = sub.add_parser("cards")
     k.add_argument("out")
-    k.add_argument("--all", action="store_true")
+    scope(k)
     s = sub.add_parser("save")
     s.add_argument("path")
     r = sub.add_parser("review")
     r.add_argument("out", nargs="?", default=str(REVIEW_PATH))
-    r.add_argument("--all", action="store_true")
-    r.add_argument("--run", nargs="+", default=[], help="이 실행들만 (run_id 앞자리)")
+    scope(r)
     a = sub.add_parser("agree")
     a.add_argument("path", nargs="?", default=str(REVIEW_PATH))
+    scope(a)
     ap.add_argument("--db", default="podcast")
     args = ap.parse_args(argv)
     with mixdb.connect(args.db) as conn:
         if not has_service_runs(conn):
             print("mix.service_runs 가 없음. 진우가 먼저: .venv\\Scripts\\python migrate_service.py")
             return 1
+        if args.cmd != "save":
+            runs = select_runs(conn, args.all, args.latest, args.run)
         if args.cmd == "check":
-            print_check(conn, scope_run_ids(conn, args.all))
+            print_check(conn, runs)
         elif args.cmd == "cards":
-            cards = make_cards(conn, scope_run_ids(conn, args.all))
+            cards = make_cards(conn, runs)
             Path(args.out).write_text(json.dumps(cards, ensure_ascii=False, indent=1), encoding="utf-8")
             print(f"카드 {len(cards)}개 → {args.out}")
         elif args.cmd == "review":
-            runs = pick_run_ids(conn, args.run) if args.run else scope_run_ids(conn, args.all)
             n = write_review(conn, runs, args.out)
             print(f"진우 확인표 {n}줄 → {args.out} (번호 열쇠 {keys_path(args.out)})")
         elif args.cmd == "agree":
-            print_agreement(agreement(conn, args.path))
+            checked = args.all or args.latest or args.run
+            print_agreement(agreement(conn, args.path, runs if checked else None))
         else:
             items = json.loads(Path(args.path).read_text(encoding="utf-8"))
             print(f"근거 판정 {save(conn, items)}개 저장")

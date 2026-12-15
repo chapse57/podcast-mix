@@ -416,6 +416,59 @@ class EvalOpsDbTests(DbCase):
             self.assertEqual(gr.main(["--db", TEST_DB, "review", str(md), "--run", str(runs[1])[:8]]), 0)
         self.assertIn("진우 확인표 5줄", buf.getvalue())
 
+    def test_grounding_latest_same_bundle(self):
+        """--latest: 질문마다 최근 실행. review 표·cards·agree 가 같은 함수로 같은 묶음을 본다."""
+        self.run_sa(FakeAsk(self.conn, self.eps, self.plan))
+        old = gr.scope_run_ids(self.conn)
+        self.run_sa(FakeAsk(self.conn, self.eps, self.plan))                  # 다시 돌림 → 새 실행 3개
+        FakeAsk(self.conn, self.eps, self.plan)(RUBRIC.get(1).ko)             # 채점에 안 넣은 실행(최근이어도 제외)
+        scored = gr.scope_run_ids(self.conn)
+        self.assertEqual(len(scored), 6)
+        latest = gr.latest_run_ids(self.conn)
+        self.assertEqual(latest, [x for x in scored if x not in old])          # 두 번째 묶음, 질문 번호 순
+        self.assertEqual([self.q("select min(question_no) from mix.eval_runs where run_id = %s", (x,))
+                          for x in latest], [1, 2, 3])
+        self.assertEqual(gr.select_runs(self.conn, latest=True), latest)
+        self.assertEqual(gr.select_runs(self.conn, latest=True, runs=[str(old[0])[:8]]), [old[0]])  # --run 이 먼저
+        self.assertEqual(gr.select_runs(self.conn), scored)
+
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        md, cj_path = tmp / "grounding_review.md", tmp / "cards.json"
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(gr.main(["--db", TEST_DB, "review", str(md), "--latest"]), 0)
+            self.assertEqual(gr.main(["--db", TEST_DB, "cards", str(cj_path), "--latest"]), 0)
+        want = gr.bundle_keys(self.conn, latest)
+        self.assertEqual(len(want), 13)                                        # 5 + 3 + 5, 소개 전부
+        review_keys = [(k["run_id"], k["episode_id"])
+                       for k in json.loads(gr.keys_path(md).read_text(encoding="utf-8"))]
+        cards = json.loads(cj_path.read_text(encoding="utf-8"))
+        self.assertEqual(review_keys, want)
+        self.assertEqual([(c["run_id"], c["episode_id"]) for c in cards], want)   # 같은 묶음, 같은 순서
+        self.assertTrue({k[0] for k in want} <= {str(x) for x in latest})
+
+        # claude 가 그 카드 전부 판정 → agree --latest 는 묶음이 같아 통과, 진우 빈칸이면 비교 0
+        gr.save(self.conn, [{"run_id": c["run_id"], "episode_id": c["episode_id"], "made_up": False,
+                             "basis": c["evidence"][0], "note": "쇼노트와 같음"} for c in cards])
+        self.assertEqual(gr.make_cards(self.conn, latest), [])                # 판정한 것은 cards 에서 빠짐
+        self.assertEqual(gr.bundle_keys(self.conn, latest), want)              # 묶음 자체는 그대로
+        s = gr.agreement(self.conn, md, latest)
+        self.assertEqual((s["rows"], s["blank"]), (13, 13))
+
+        # 다른 묶음으로 만든 표는 agree --latest 가 멈춘다
+        md_all = tmp / "all.md"
+        with contextlib.redirect_stdout(io.StringIO()):
+            gr.main(["--db", TEST_DB, "review", str(md_all)])
+        self.assertEqual(len(json.loads(gr.keys_path(md_all).read_text(encoding="utf-8"))), 26)
+        with self.assertRaisesRegex(ValueError, "묶음"):
+            gr.agreement(self.conn, md_all, latest)
+        with self.assertRaisesRegex(ValueError, "묶음"):
+            gr.main(["--db", TEST_DB, "agree", str(md_all), "--latest"])
+        gr.agreement(self.conn, md_all)                                        # 옵션 없으면 묶음 검사 안 함
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            gr.main(["--db", TEST_DB, "review", str(md), "--latest", "--all"])   # 함께 못 씀
+
     def test_rubric_has_made_up_rule(self):
         rubric = (Path(__file__).resolve().parent.parent / "RUBRIC.md").read_text(encoding="utf-8")
         for phrase in ("쇼노트에 근거가 없는 것은 \"지어냄\"", "번역이 쇼노트의 뜻을 바꾼 것도 \"지어냄\"",
