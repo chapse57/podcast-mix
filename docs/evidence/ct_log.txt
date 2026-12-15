@@ -1,0 +1,26 @@
+podcast-dev-service  | INFO:     Started server process [1]
+podcast-dev-service  | INFO:     Waiting for application startup.
+podcast-dev-service  | INFO:     Application startup complete.
+podcast-dev-service  | INFO:     Uvicorn running on http://0.0.0.0:8000 (Press CTRL+C to quit)
+podcast-dev-service  | INFO:     172.22.0.1:56302 - "GET /health HTTP/1.1" 503 Service Unavailable
+podcast-dev-service  | Could not reach the Hub (Cannot reach https://huggingface.co/api/models/intfloat/multilingual-e5-small: offline mode is enabled. To disable it, please unset the `HF_HUB_OFFLINE` environment variable.). Using cached commit hash for 'intfloat/multilingual-e5-small'.
+podcast-dev-service  | 
+Loading weights:   0%|          | 0/199 [00:00<?, ?it/s]
+Loading weights: 100%|██████████| 199/199 [00:00<00:00, 2544.33it/s]
+podcast-dev-service  | INFO:     172.22.0.1:56318 - "GET /health HTTP/1.1" 503 Service Unavailable
+podcast-dev-service  | INFO:     127.0.0.1:45918 - "GET /health HTTP/1.1" 503 Service Unavailable
+podcast-dev-service  | INFO:     172.22.0.1:53006 - "GET /health HTTP/1.1" 503 Service Unavailable
+podcast-dev-service  | INFO:     172.22.0.1:53020 - "GET /health HTTP/1.1" 503 Service Unavailable
+podcast-dev-service  | INFO:     127.0.0.1:59724 - "GET /health HTTP/1.1" 503 Service Unavailable
+podcast-dev-service  | INFO:     172.22.0.1:53022 - "GET /health HTTP/1.1" 503 Service Unavailable
+podcast-dev-service  | INFO:     172.22.0.1:53030 - "GET /health HTTP/1.1" 503 Service Unavailable
+podcast-dev-service  | INFO:     127.0.0.1:59730 - "GET /health HTTP/1.1" 503 Service Unavailable
+podcast-dev-service  | INFO:     172.22.0.1:53250 - "GET /health HTTP/1.1" 503 Service Unavailable
+podcast-dev-service  | [service] 검색 준비 끝 15.9초 (e5 모델 4.96초, 거르기 목록 10.94초, 뺀 에피소드 719개)
+podcast-dev-service  | INFO:     172.22.0.1:53258 - "GET /health HTTP/1.1" 200 OK
+podcast-dev-service  | INFO:     127.0.0.1:60348 - "GET /health HTTP/1.1" 200 OK
+podcast-dev-service  | INFO:     172.22.0.1:53260 - "POST /ask HTTP/1.1" 200 OK
+podcast-dev-service  | INFO:     172.22.0.1:60142 - "POST /ask HTTP/1.1" 200 OK
+podcast-dev-service  | INFO:     172.22.0.1:33120 - "GET /health HTTP/1.1" 200 OK
+podcast-dev-service  | [service] DB 연결이 끊겨 있어 한 번 다시 연결함: AdminShutdown: terminating connection due to administrator command
+podcast-dev-service  | INFO:     172.22.0.1:33136 - "POST /ask HTTP/1.1" 200 OK

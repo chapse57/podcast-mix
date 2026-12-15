@@ -20,7 +20,8 @@ MCP(Model Context Protocol, Claude 앱이 바깥 도구를 부르는 약속)로 
 3. `claude_desktop_config.example.json`의 `"podcast-mix": {...}`를 그 파일의 `mcpServers` 안에 넣는다
    (`mcpServers`가 이미 있으면 그 안에 한 항목으로 더한다. 파일을 통째로 바꾸지 않는다)
 4. 앱을 완전히 끄고(트레이 아이콘에서 종료) 다시 켠다. 도구 목록에 `search_episodes`가 보이면 된다
-5. 첫 질문은 모델을 올리느라 20초쯤 걸릴 수 있다(서버가 켜질 때 미리 올려 둔다)
+5. 서버가 켜지면 뒤에서 e5 모델과 거르기 목록을 미리 준비한다(서비스 컨테이너에서 한 번 잰 같은 준비는 15.9초 = 모델 5.0초 + 거르기 목록 10.9초).
+   준비가 끝나기 전에 온 질문은 그 준비가 끝나기를 기다린다(모델은 한 번만 불러온다). 준비가 실패해도 첫 질문 때 다시 한다
 
 비밀번호는 `%APPDATA%\postgresql\pgpass.conf`의 `podcast_reader` 줄을 libpq가 찾는다. 설정 조각에 넣지 않는다.
 
