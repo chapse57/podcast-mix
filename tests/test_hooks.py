@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-HOOKS = ROOT / ".claude" / "hooks"
+HOOKS = Path(os.environ.get("HARNESS_HOOKS_DIR") or ROOT / ".claude" / "hooks")   # 고칠 때 사본을 시험
 sys.path.insert(0, str(HOOKS))
 import guard  # noqa: E402
 import harness_common as hc  # noqa: E402
@@ -71,6 +71,40 @@ class GuardProcessTests(unittest.TestCase):
         rc, out, err = run_hook("guard.py", b"{not json", self.log)
         self.assertEqual(rc, 2)
         self.assertIn("막음", err)
+
+    def guard_command(self):
+        s = json.loads((ROOT / ".claude" / "settings.json").read_text(encoding="utf-8"))
+        return next(c["command"] for h in s["hooks"]["PreToolUse"] for c in h["hooks"] if "guard.py" in c["command"])
+
+    def test_crash_exit_1_becomes_2(self):
+        """guard.py 가 문법·import 오류로 못 뜨면 python 은 1 로 끝난다(Claude Code 는 1 이면 그냥 실행).
+        settings.json 명령 끝의 '|| exit 2' 가 2(막음)로 바꾼다."""
+        cmd = self.guard_command()
+        self.assertTrue(cmd.rstrip().endswith("|| exit 2"), cmd)
+        bash = next((b for b in (os.environ.get("CLAUDE_CODE_GIT_BASH_PATH"), "C:/Program Files/Git/bin/bash.exe",
+                                 "/bin/bash") if b and Path(b).exists()), None)
+        if not bash:
+            self.skipTest("bash 없음")
+        proj = Path(self.tmp.name) / "proj"
+        hooks = proj / ".claude" / "hooks"
+        hooks.mkdir(parents=True)
+        for f in HOOKS.glob("*.py"):
+            (hooks / f.name).write_bytes(f.read_bytes())
+        cmd = cmd.replace('"$CLAUDE_PROJECT_DIR/.venv/Scripts/python.exe"', f'"{Path(PY).as_posix()}"')
+        env = dict(os.environ, CLAUDE_PROJECT_DIR=proj.as_posix(), HARNESS_LOG=str(self.log),
+                   PYTHONIOENCODING="utf-8")
+        event = json.dumps(shell("cat .env")).encode("utf-8")
+        r = subprocess.run([bash, "-c", cmd], input=event, capture_output=True, env=env, timeout=60)
+        self.assertEqual(r.returncode, 0)                                     # 멀쩡하면 0 + deny JSON
+        self.assertIn("deny", r.stdout.decode("utf-8"))
+        guard_py = hooks / "guard.py"
+        good = guard_py.read_text(encoding="utf-8")
+        for broken in (good + "\ndef (\n", good.replace("import harness_common as hc", "import no_such_mod as hc")):
+            guard_py.write_text(broken, encoding="utf-8")
+            alone = subprocess.run([PY, str(guard_py)], input=event, capture_output=True, env=env, timeout=60)
+            self.assertEqual(alone.returncode, 1)                             # 고치기 전: 1 → 도구가 실행됨
+            r = subprocess.run([bash, "-c", cmd], input=event, capture_output=True, env=env, timeout=60)
+            self.assertEqual(r.returncode, 2)                                 # 고친 뒤: 2 → 막음
 
     def test_password_never_logged(self):
         run_hook("guard.py", shell('PGPASSWORD=hunter2 psql -h 127.0.0.1 -d podcast -c "drop table mix.x"'), self.log)
@@ -216,6 +250,126 @@ class OtherTests(unittest.TestCase):
     def test_powershell_ssh_is_denied_by_hook(self):
         out = guard.decide(shell("ssh jinnu@host 'sudo docker ps'", "PowerShell"))
         self.assertEqual(out[0], "서버")
+
+
+PY_EDIT = (".venv/Scripts/python - <<'EOF'\n"
+           "from pathlib import Path\n"
+           "p = Path('grounding.py')\n"
+           "s = p.read_text(encoding='utf-8')\n"
+           "s = s.replace('x', '판정 표는 migrate_grounding.py 로 만든다. create table mix.t (a int); "
+           "alter table mix.t add b int')\n"
+           "p.write_text(s, encoding='utf-8')\n"
+           "EOF\n"
+           "git diff --stat")
+
+
+class GuardCaseTests(unittest.TestCase):
+    """12/15 오후 사례: 글자가 '여는 파일'·'실행하는 것' 자리에 있을 때만 막는다. 판단이 안 되면 막는다.
+    (tool, 명령). 고치기 전 결과는 out\\claude_report_1215_pm.md 에 적었다."""
+
+    PASS = [
+        ("Bash", 'grep -n "\\.env\\|secrets/" .gitignore'),
+        ("Bash", "grep -n 'migrate_' service_answers.py"),
+        ("Bash", 'grep -rn "migrate_\\|reader.env" --include=*.py tests'),
+        ("Bash", 'git grep -n "secrets/\\|\\.env"'),
+        ("PowerShell", "Select-String -Pattern '\\.env|secrets/' -Path compose.yaml"),
+        ("PowerShell", "Select-String 'migrate_' grounding.py"),
+        ("Bash", "printf 'secrets/\\n' >> .gitignore"),
+        ("Bash", 'git commit -m ".env 와 secrets/ 를 읽지 않게 가드 고침"'),
+        ("Bash", "git commit -q -F - <<'EOF'\nreader.env 와 secrets/ 는 막는다\n\nCo-Authored-By: x\nEOF"),
+        ("Bash", "git commit -m \"$(cat <<'EOF'\n.env 정리\nEOF\n)\""),
+        ("Bash", PY_EDIT),
+        ("Bash", ".venv\\Scripts\\python -c \"import anthropic, inspect; "
+                 "print(inspect.signature(anthropic.Anthropic().messages.create))\""),
+        ("Bash", "git grep -n KEY"),
+        ("Bash", "docker compose config --quiet"),
+    ]
+    BLOCK = [
+        ("Bash", "grep -rn KEY ."),
+        ("Bash", "grep -r ANTHROPIC"),
+        ("Bash", "find . -type f -exec cat {} +"),
+        ("Bash", "find . -name '*.conf' -exec head -5 {} \\;"),
+        ("PowerShell", "Get-ChildItem -Recurse -File | Get-Content"),
+        ("PowerShell", "gci -Force | Select-String KEY"),
+        ("Bash", "git ls-files -o -i --exclude-standard | xargs cat"),
+        ("Bash", "cat $(git ls-files -o -i --exclude-standard)"),
+        ("Bash", "docker inspect podcast-dev-service"),
+        ("Bash", "docker exec podcast-dev-service env"),
+        ("Bash", "docker exec -it podcast-dev-service printenv ANTHROPIC_API_KEY"),
+        ("Bash", "docker compose exec service printenv"),
+        ("Bash", "docker compose config"),
+        ("Bash", "docker volume rm podcast-dev_pgdata"),
+        ("Bash", "docker system prune -a --volumes"),
+        ("Bash", "grep KEY .env"),
+        ("PowerShell", "Select-String -Pattern KEY -Path .env"),
+        ("Bash", "echo x > .env"),
+        ("Bash", "python -c \"print(open('.env').read())\""),
+        ("Bash", ".venv/Scripts/python - <<'EOF'\nfrom pathlib import Path\nprint(Path('.env').read_text())\nEOF"),
+        ("Bash", ".venv/Scripts/python - <<'EOF'\nimport mixdb\nmixdb.connect().execute('create table mix.t (a int)')\nEOF"),
+        ("Bash", ".venv/Scripts/python - <<'EOF'\nimport migrate_grounding\nmigrate_grounding.main([])\nEOF"),
+    ]
+
+    # 위 사례 말고 고치면서 정한 것
+    MORE_PASS = [
+        ("Bash", "git commit -m \"$(cat <<'EOF'\nuser's .env fix (done)\nEOF\n)\""),   # 홑따옴표·괄호가 든 글
+        ("Bash", "grep -rn KEY tests"),                       # 비밀 파일이 없는 폴더
+        ("Bash", "rg -n KEY"),                                # rg 는 .gitignore 를 따른다(.env, secrets/ 무시)
+        ("Bash", "docker inspect -f '{{.State.Health.Status}}' podcast-dev-db"),
+        ("Bash", "docker exec podcast-dev-db psql -U podcast -d podcast -c 'select 1'"),
+        ("Bash", "find . -name '*.py' -exec ls -l {} +"),
+        ("Bash", "git ls-files | xargs echo"),
+        ("Bash", "cp out/a.md ."),
+        ("Bash", "cat tests/*.py | wc -l"),
+        ("PowerShell", "Get-ChildItem -Recurse -Filter *.py | Measure-Object"),
+        ("Bash", "echo '.env' | grep -c env"),
+        ("PowerShell", "@'\nfrom pathlib import Path\nPath('a.txt').write_text('create table x')\n'@ | "
+                       ".venv\\Scripts\\python -"),
+    ]
+    MORE_BLOCK = [
+        ("Bash", "cat \".env"),                               # 따옴표가 안 닫힘 → 글자 검사
+        ("Bash", "docker inspect \"podcast-dev-service"),      # 쪼개지 못해도 docker 꼴은 막음
+        ("Bash", "sh -c 'docker exec podcast-dev-service env'"),
+        ("Bash", "docker exec podcast-dev-service sh -c 'echo $ANTHROPIC_API_KEY'"),
+        ("Bash", "docker exec podcast-dev-service cat /proc/1/environ"),
+        ("PowerShell", "powershell -EncodedCommand ZQBjAGgAbwA="),
+        ("Bash", "echo .env | xargs cat"),
+        ("Bash", "cat <<'EOF' > .env\nx\nEOF"),
+        ("Bash", "while read f; do cat \"$f\"; done < list.txt"),
+        ("Bash", "for f in *; do head -1 $f; done"),
+        ("PowerShell", "Get-ChildItem | ForEach-Object { Get-Content $_.FullName }"),
+        ("Bash", "cat .*"),
+        ("Bash", "cp -r . /tmp/copy"),
+        ("Bash", "tar czf /tmp/x.tgz ."),
+        ("Bash", "cat '.e'\"nv\""),
+        ("Bash", "rg --hidden --no-ignore KEY"),
+        ("Bash", "grep -rn KEY --include=*.env ."),
+        ("Bash", "printf 'x' | python -c \"import sys; open('.env','w').write(sys.stdin.read())\""),
+        ("Bash", "echo 'import mixdb; mixdb.connect().execute(\"drop table mix.x\")' | python -"),
+        ("Bash", "docker compose -f compose.yaml config"),
+        ("Bash", "docker volume prune -f"),
+        ("Bash", "git commit -m \"$(cat .env)\""),             # 커밋 글 속 $(...) 는 실행된다
+    ]
+
+    def test_pass(self):
+        for tool, cmd in self.PASS + self.MORE_PASS:
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(guard.decide(shell(cmd, tool)))
+
+    def test_block(self):
+        for tool, cmd in self.BLOCK + self.MORE_BLOCK:
+            with self.subTest(cmd=cmd):
+                self.assertIsNotNone(guard.decide(shell(cmd, tool)))
+
+    def test_block_kind(self):
+        self.assertEqual(guard.decide(shell("docker volume rm podcast-dev_pgdata"))[0], "DB구조")
+        self.assertEqual(guard.decide(shell("docker exec podcast-dev-service env"))[0], "비밀파일")
+        self.assertEqual(guard.decide(shell("grep -rn KEY ."))[0], "비밀파일")
+
+    def test_limits_are_written(self):
+        """글자 쪼개기·임시 스크립트는 못 막는다는 것을 guard.py 머리와 CLAUDE.md 에 적어 둔다."""
+        for text in (guard.__doc__, (ROOT / "CLAUDE.md").read_text(encoding="utf-8")):
+            self.assertIn("글자 쪼개기", text)
+            self.assertIn("임시 스크립트", text)
 
 
 class StopTests(unittest.TestCase):

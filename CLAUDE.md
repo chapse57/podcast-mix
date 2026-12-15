@@ -17,7 +17,10 @@
 
 ## 하네스 (부탁이 아니라 강제)
 `.claude/settings.json`의 hooks(Claude Code가 도구 실행 전·끝낼 때 자동으로 돌리는 스크립트, `.claude/hooks/`)가 위 규칙을 지킨다.
-- `guard.py`(도구 실행 전): 비밀번호 파일(`secrets/` 아래 포함)을 Read·Grep·Edit·셸 명령으로 여는 것, `podcast` DB에 ALTER·CREATE·DROP·TRUNCATE, `migrate_*.py` 실행, ssh·scp, `docker compose down -v`를 막는다. 시험 DB(`podcast_test*`)는 `-d podcast_test_...`, `--db podcast_test_...`로 밝히면 허용
+- `guard.py`(도구 실행 전): 비밀번호 파일(`secrets/` 아래 포함)을 Read·Grep·Edit·셸 명령으로 여는 것, `podcast` DB에 ALTER·CREATE·DROP·TRUNCATE, `migrate_*.py` 실행, ssh·scp, `docker compose down -v`·볼륨 지우기를 막는다. 시험 DB(`podcast_test*`)는 `-d podcast_test_...`, `--db podcast_test_...`로 밝히면 허용
+- `guard.py`는 글자가 "여는 파일"·"실행하는 것" 자리에 있을 때만 막는다. grep 무늬·커밋 글·echo 인자·파일 고치는 python 코드 속 글자는 통과. 대신 폴더 통째 읽기(`grep -r .`, `find -exec cat`, 목록 `| Get-Content`), 컨테이너 환경 변수 보기(`docker inspect`, `docker exec ... env`, `docker compose config`)를 막는다. 명령을 쪼개 보지 못하면 글자만 보고 막는다
+- `guard.py`가 문법·import 오류로 못 떠도(종료 코드 1) settings.json 명령 끝 `|| exit 2`가 막음으로 바꾼다(Claude Code 는 2만 막음으로 본다)
+- 가드의 한계(글자 검사로는 못 막는다): 글자 쪼개기(변수로 이어 붙이기, base64·`\x2e`), 임시 스크립트 우회(파일에 코드를 써 두고 실행), 프로그램이 스스로 여는 것. 가드는 실수 막기용이고, 비밀 값을 작업 폴더에 두지 않는 것이 진짜 방어다
 - `guard.py`는 파일 고치기(Edit·Write)가 지금 작업 폴더(worktree) 밖을 향하는 것도 막는다. 예외는 임시 폴더(scratchpad)와 `~/.claude/projects`(기억)
 - `session_info.py`(창이 열릴 때): 폴더·브랜치·역할(`PARALLEL.md` 표)·시험 DB 를 한 줄로 보여 주고, 서로 안 맞으면 크게 경고한다
 - 시험 DB 잠금(`tests/dblock.py`): 시험은 시험 DB·그 이름의 덤프 파일에 손대기 전에 그 DB 이름으로 잠근다. 다른 시험이 쓰고 있으면 지우지 않고 기다리고, `PODCAST_TEST_LOCK_WAIT`초(기본 600)가 지나면 누가(폴더, pid, 시작 시각) 쓰는지 말하고 멈춘다. 잠금은 DB 연결이라 시험이 죽으면 저절로 풀린다
